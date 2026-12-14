@@ -18,6 +18,7 @@ from .assembler import WAHSBundleAssembler, normalize_conversation_turns
 from .config import WahsEngineSettings
 from .demo_bundles import DemoBundleRegistry
 from .jwt_claims import VerifiedCallerIdentity, decode_and_bind_jwt, extract_bearer_token
+from .medlog import drain_pending_medlog_tasks, mint_wahs_medlog_receipt, normalize_medlog_content_mode
 from .pipeline import EnricherPipeline
 from .profile_registry import load_profile_registry, serialize_profiles_catalog
 from .schemas import OpenAIChatCompletionRequest, WahsContextPreviewRequest, WahsRequestOptions
@@ -64,6 +65,7 @@ def create_app(
         try:
             yield
         finally:
+            await drain_pending_medlog_tasks(timeout=5.0)
             await assembler.aclose()
             await southbound.aclose()
 
@@ -128,6 +130,8 @@ def create_app(
             "enabled_enrichers": list(cfg.enabled_enrichers),
             "allow_local_bundle_mode": cfg.allow_local_bundle_mode,
             "demo_bundles_enabled": bool(demo_registry is not None),
+            "medlog_enabled": bool(cfg.medlog_endpoint and cfg.medlog_api_key),
+            "medlog_content_mode": normalize_medlog_content_mode(cfg.medlog_content_mode),
         }
 
     @application.get("/v1/models")
@@ -210,16 +214,31 @@ def create_app(
     @application.post("/v1/wahs/chat/completions")
     async def chat_completions(req: OpenAIChatCompletionRequest, request: Request, response: Response) -> Any:
         t0 = time.perf_counter()
+        medlog_receipt = mint_wahs_medlog_receipt(
+            traceparent=request.headers.get("traceparent"),
+            content_mode=cfg.medlog_content_mode,
+        )
+        traceparent = medlog_receipt["traceparent"]
         options, _requested_model, ctx = await _assemble_request(req, request)
         assemble_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if req.stream:
-            sse_iter = await southbound.start_stream(ctx=ctx, req=req, options=options, assemble_ms=assemble_ms)
+            sse_iter = await southbound.start_stream(
+                ctx=ctx, req=req, options=options, assemble_ms=assemble_ms, medlog_receipt=medlog_receipt
+            )
             return StreamingResponse(
                 sse_iter, media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "X-WAHS-Prefix-Hash": ctx.prefix_cache_key_hash},
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                    "X-WAHS-Prefix-Hash": ctx.prefix_cache_key_hash,
+                    "traceparent": traceparent,
+                },
             )
-        result = await southbound.complete(ctx=ctx, req=req, options=options, assemble_ms=assemble_ms)
+        result = await southbound.complete(
+            ctx=ctx, req=req, options=options, assemble_ms=assemble_ms, medlog_receipt=medlog_receipt
+        )
         response.headers["X-WAHS-Prefix-Hash"] = ctx.prefix_cache_key_hash
+        response.headers["traceparent"] = traceparent
         return result
 
     return application

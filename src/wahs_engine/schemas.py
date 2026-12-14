@@ -41,6 +41,10 @@ class WahsRequestOptions(BaseModel):
     enrichers: Optional[List[str]] = None
     refresh: bool = False
     emit_stream_events: bool = True
+    lineage_run_id: Optional[str] = None
+    caller_type: Optional[str] = None
+    caller_id: Optional[str] = None
+    session_id: Optional[str] = None
 
 
 def _resolve_wahs_options(

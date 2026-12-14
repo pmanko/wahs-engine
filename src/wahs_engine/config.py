@@ -108,6 +108,9 @@ class WahsEngineSettings:
     cache_ttl_seconds: float = 1800.0
     fhir_timeout_seconds: float = 25.0
     llm_timeout_seconds: float = 120.0
+    medlog_endpoint: str = ""
+    medlog_api_key: str = ""
+    medlog_content_mode: str = "redacted"
     engine_version: str = "0.2.0"
 
     def __post_init__(self) -> None:
@@ -248,4 +251,7 @@ class WahsEngineSettings:
             cache_ttl_seconds=float(os.environ.get("WAHS_CACHE_TTL_SECONDS", "1800.0")),
             fhir_timeout_seconds=float(os.environ.get("WAHS_FHIR_TIMEOUT_SECONDS", "25.0")),
             llm_timeout_seconds=float(os.environ.get("WAHS_LLM_TIMEOUT_SECONDS", "120.0")),
+            medlog_endpoint=_env_str("MEDLOG_ENDPOINT", "WAHS_MEDLOG_ENDPOINT"),
+            medlog_api_key=_env_str("MEDLOG_API_KEY", "WAHS_MEDLOG_API_KEY"),
+            medlog_content_mode=_env_str("MEDLOG_CONTENT_MODE", "WAHS_MEDLOG_CONTENT_MODE", default="redacted"),
         )

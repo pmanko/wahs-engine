@@ -15,6 +15,12 @@ import httpx
 
 from .assembler import AssembledWahsContext, normalize_conversation_turns
 from .config import ModelSpec, WahsEngineSettings
+from .medlog import (
+    build_wahs_medlog_events,
+    mint_wahs_medlog_receipt,
+    normalize_medlog_content_mode,
+    schedule_medlog_events,
+)
 from .pipeline import EnricherPipeline
 from .schemas import OpenAIChatCompletionRequest, WahsRequestOptions
 from .tokenizers_registry import count_chat_messages_tokens, get_exact_token_counter
@@ -90,8 +96,19 @@ def build_x_wahs_envelope(
     exact_prompt_tokens: int = 0, upstream_prompt_tokens: int = 0, upstream_num_ctx: Optional[int] = None,
     suspected_upstream_truncation: bool = False,
     history_trimmed_turns: int = 0, enrichment_tokens: int = 0, enrichment_text: str = "",
+    medlog_receipt: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     manifest, enricher_list = ctx.condensed.completeness_manifest or {}, [dict(e) for e in enrichers]
+    ai_prov: Dict[str, Any] = {
+        "resourceType": "Provenance", "profile": "http://hl7.org/fhir/uv/aitransparency/StructureDefinition/AI-Provenance",
+        "recorded_model": upstream_model, "requested_model": requested_model,
+        "engine": f"wahs-engine/{engine_version}",
+        "profile_id": ctx.profile_id, "prompt_id": ctx.prompt_id, "prompt_sha256": ctx.prompt_sha256,
+        "enrichment_tokens": int(enrichment_tokens),
+        "enrichers": enricher_list, "human_review_required": True,
+    }
+    if medlog_receipt and medlog_receipt.get("output_event_id"):
+        ai_prov["id"] = str(medlog_receipt["output_event_id"])
     env: Dict[str, Any] = {
         "citation_map": ctx.citation_map,
         "scope_applied": {**ctx.scope_applied, "datasets_included": ctx.datasets_included},
@@ -114,15 +131,10 @@ def build_x_wahs_envelope(
         },
         "completeness_manifest": manifest, "notices": list(ctx.notices), "enrichers": enricher_list,
         "enrichment_text": enrichment_text,
-        "ai_provenance": {
-            "resourceType": "Provenance", "profile": "http://hl7.org/fhir/uv/aitransparency/StructureDefinition/AI-Provenance",
-            "recorded_model": upstream_model, "requested_model": requested_model,
-            "engine": f"wahs-engine/{engine_version}",
-            "profile_id": ctx.profile_id, "prompt_id": ctx.prompt_id, "prompt_sha256": ctx.prompt_sha256,
-            "enrichment_tokens": int(enrichment_tokens),
-            "enrichers": enricher_list, "human_review_required": True,
-        },
+        "ai_provenance": ai_prov,
     }
+    if medlog_receipt:
+        env["medlog"] = dict(medlog_receipt)
     if timings is not None:
         env["timings"] = timings
     return env
@@ -341,7 +353,63 @@ class SouthboundOpenAIClient:
         )
         return ctx_copy, requested_model, spec, disclosures, exact_toks, trimmed, enr_toks, enr_text, prep_ms, payload
 
-    async def complete(self, *, ctx: AssembledWahsContext, req: OpenAIChatCompletionRequest, options: WahsRequestOptions, assemble_ms: float = 0.0) -> Dict[str, Any]:
+    def _emit_turn_medlog(
+        self,
+        *,
+        receipt: Mapping[str, Any],
+        ctx: AssembledWahsContext,
+        requested_model: str,
+        upstream_model: str,
+        options: WahsRequestOptions,
+        req: OpenAIChatCompletionRequest,
+        x_wahs: Mapping[str, Any],
+        disclosures: Sequence[Mapping[str, Any]],
+        answer_text: str,
+        total_latency_ms: float,
+    ) -> None:
+        if not (self.settings.medlog_endpoint and self.settings.medlog_api_key):
+            return
+        turns = normalize_conversation_turns(req.messages)
+        events = build_wahs_medlog_events(
+            receipt=receipt,
+            patient_id=ctx.patient_id,
+            verified_sub=ctx.verified_sub,
+            requested_model=requested_model,
+            upstream_model=upstream_model,
+            engine_version=self.settings.engine_version,
+            profile_id=ctx.profile_id,
+            prompt_id=ctx.prompt_id,
+            prompt_sha256=ctx.prompt_sha256,
+            condensation_meta=x_wahs.get("condensation") or {},
+            enrichers=disclosures,
+            citation_map=ctx.citation_map,
+            conversation_turns=turns,
+            system_prompt=ctx.system_prompt,
+            answer_text=answer_text,
+            total_latency_ms=total_latency_ms,
+            content_mode=normalize_medlog_content_mode(self.settings.medlog_content_mode),
+            caller_type=options.caller_type,
+            caller_id=options.caller_id or req.user,
+            session_id=options.session_id,
+            lineage_run_id=options.lineage_run_id,
+        )
+        schedule_medlog_events(
+            endpoint=self.settings.medlog_endpoint,
+            api_key=self.settings.medlog_api_key,
+            events=events,
+            traceparent=str(receipt.get("traceparent") or "") or None,
+        )
+
+    async def complete(
+        self,
+        *,
+        ctx: AssembledWahsContext,
+        req: OpenAIChatCompletionRequest,
+        options: WahsRequestOptions,
+        assemble_ms: float = 0.0,
+        medlog_receipt: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        receipt = dict(medlog_receipt) if medlog_receipt else mint_wahs_medlog_receipt(content_mode=self.settings.medlog_content_mode)
         ctx, requested_model, spec, disclosures, exact_toks, trimmed, enr_toks, enr_text, prep_ms, payload = await self._prepare_turn(ctx, req, stream=False, assemble_ms=assemble_ms)
         sent_num_ctx = int(payload["num_ctx"]) if "num_ctx" in payload else None
 
@@ -362,12 +430,13 @@ class SouthboundOpenAIClient:
         t_obj = body.get("timings") if isinstance(body, Mapping) and isinstance(body.get("timings"), Mapping) else {}
         prompt_n, prompt_ms = int(t_obj.get("prompt_n") or 0), float(t_obj.get("prompt_ms") or 0.0)
         pred_n, pred_ms = int(t_obj.get("predicted_n") or 0), float(t_obj.get("predicted_ms") or 0.0)
+        total_ms = round(prep_ms + llm_ms, 2)
 
         x_wahs = build_x_wahs_envelope(
             ctx=ctx, requested_model=requested_model, upstream_model=spec.upstream_model, options=options,
             engine_version=self.settings.engine_version, enrichers=disclosures,
             timings={
-                "engine_prep_ms": prep_ms, "upstream_llm_ms": llm_ms, "total_latency_ms": round(prep_ms + llm_ms, 2),
+                "engine_prep_ms": prep_ms, "upstream_llm_ms": llm_ms, "total_latency_ms": total_ms,
                 "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 2), "prompt_per_second": round(prompt_n / (prompt_ms / 1000.0), 2) if prompt_ms > 0 else 0.0,
                 "predicted_n": pred_n, "predicted_ms": round(pred_ms, 2), "predicted_per_second": round(pred_n / (pred_ms / 1000.0), 2) if pred_ms > 0 else 0.0,
                 "cache_n": int(t_obj.get("cache_n") or 0),
@@ -375,6 +444,19 @@ class SouthboundOpenAIClient:
             exact_prompt_tokens=exact_toks, upstream_prompt_tokens=up_ptoks, upstream_num_ctx=sent_num_ctx,
             suspected_upstream_truncation=bool(up_ptoks > 0 and exact_toks >= 1024 and up_ptoks < int(exact_toks * 0.85)),
             history_trimmed_turns=trimmed, enrichment_tokens=enr_toks, enrichment_text=enr_text,
+            medlog_receipt=receipt,
+        )
+        self._emit_turn_medlog(
+            receipt=receipt,
+            ctx=ctx,
+            requested_model=requested_model,
+            upstream_model=spec.upstream_model,
+            options=options,
+            req=req,
+            x_wahs=x_wahs,
+            disclosures=disclosures,
+            answer_text=cleaned,
+            total_latency_ms=total_ms,
         )
         return {
             "id": body.get("id") or f"chatcmpl-wahs-{uuid.uuid4().hex[:12]}",
@@ -386,7 +468,16 @@ class SouthboundOpenAIClient:
             "x_wahs": x_wahs,
         }
 
-    async def start_stream(self, *, ctx: AssembledWahsContext, req: OpenAIChatCompletionRequest, options: WahsRequestOptions, assemble_ms: float = 0.0) -> AsyncIterator[str]:
+    async def start_stream(
+        self,
+        *,
+        ctx: AssembledWahsContext,
+        req: OpenAIChatCompletionRequest,
+        options: WahsRequestOptions,
+        assemble_ms: float = 0.0,
+        medlog_receipt: Optional[Mapping[str, Any]] = None,
+    ) -> AsyncIterator[str]:
+        receipt = dict(medlog_receipt) if medlog_receipt else mint_wahs_medlog_receipt(content_mode=self.settings.medlog_content_mode)
         ctx, requested_model, spec, disclosures, exact_toks, trimmed, enr_toks, enr_text, prep_ms, payload = await self._prepare_turn(ctx, req, stream=True, assemble_ms=assemble_ms)
         sent_num_ctx = int(payload["num_ctx"]) if "num_ctx" in payload else None
         client = self._get_http_client()
@@ -395,6 +486,7 @@ class SouthboundOpenAIClient:
         async def _sse() -> AsyncIterator[str]:
             cid, created, finish_reason, up_usage = f"chatcmpl-wahs-{uuid.uuid4().hex[:12]}", int(time.time()), "stop", {}
             stripper = _StreamingThinkStripper()
+            answer_parts: List[str] = []
             role_chunk: Dict[str, Any] = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": requested_model, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
             if options.emit_stream_events:
                 role_chunk["x_wahs_stream"] = {"event": "context_ready", "prefix_cache_key_hash": ctx.prefix_cache_key_hash, "citation_map": ctx.citation_map}
@@ -446,9 +538,11 @@ class SouthboundOpenAIClient:
                     delta = (ch.get("delta") or {}) if isinstance(ch, Mapping) else {}
                     piece = stripper.feed(str(delta.get("content") or "") if isinstance(delta, Mapping) else "")
                     if piece:
+                        answer_parts.append(piece)
                         yield f"data: {json.dumps({'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': requested_model, 'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]})}\n\n"
                 tail = stripper.flush()
                 if tail:
+                    answer_parts.append(tail)
                     yield f"data: {json.dumps({'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': requested_model, 'choices': [{'index': 0, 'delta': {'content': tail}, 'finish_reason': None}]})}\n\n"
             except httpx.HTTPError as exc:
                 err_chunk = {"id": cid, "error": {"message": f"Southbound LLM stream interrupted: {exc}", "status": 502}}
@@ -459,14 +553,28 @@ class SouthboundOpenAIClient:
                 await resp.aclose()
 
             llm_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+            total_ms = round(prep_ms + llm_ms, 2)
             up_ptoks = int(up_usage.get("prompt_tokens") or 0)
             x_wahs = build_x_wahs_envelope(
                 ctx=ctx, requested_model=requested_model, upstream_model=spec.upstream_model, options=options,
                 engine_version=self.settings.engine_version, enrichers=disclosures,
-                timings={"engine_prep_ms": prep_ms, "upstream_llm_ms": llm_ms, "total_latency_ms": round(prep_ms + llm_ms, 2)},
+                timings={"engine_prep_ms": prep_ms, "upstream_llm_ms": llm_ms, "total_latency_ms": total_ms},
                 exact_prompt_tokens=exact_toks, upstream_prompt_tokens=up_ptoks, upstream_num_ctx=sent_num_ctx,
                 suspected_upstream_truncation=bool(up_ptoks > 0 and exact_toks >= 1024 and up_ptoks < int(exact_toks * 0.85)),
                 history_trimmed_turns=trimmed, enrichment_tokens=enr_toks, enrichment_text=enr_text,
+                medlog_receipt=receipt,
+            )
+            self._emit_turn_medlog(
+                receipt=receipt,
+                ctx=ctx,
+                requested_model=requested_model,
+                upstream_model=spec.upstream_model,
+                options=options,
+                req=req,
+                x_wahs=x_wahs,
+                disclosures=disclosures,
+                answer_text="".join(answer_parts).strip(),
+                total_latency_ms=total_ms,
             )
             fchunk: Dict[str, Any] = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": requested_model, "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}], "x_wahs": x_wahs}
             if up_usage:
