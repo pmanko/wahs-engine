@@ -14,7 +14,9 @@ FROM python:3.12-slim
 WORKDIR /app
 
 ARG WAHS_BUILD_REVISION=dev
-LABEL org.opencontainers.image.revision=${WAHS_BUILD_REVISION}
+LABEL org.opencontainers.image.revision=${WAHS_BUILD_REVISION} \
+      org.opencontainers.image.source="https://github.com/pmanko/wahs-engine" \
+      org.opencontainers.image.description="Standalone OpenAI-compatible FHIR condensation and enrichment middleware for WA Health Summary"
 
 COPY --from=builder /wheels /wheels
 COPY --from=builder /tiktoken_cache /opt/tiktoken_cache
