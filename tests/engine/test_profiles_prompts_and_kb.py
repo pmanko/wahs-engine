@@ -349,6 +349,7 @@ def test_profiles_endpoint_live_prompt_reload_prefix_invariance_and_422_gates(tm
             "rag-overflow",
             "core-enriched",
             "full-enriched",
+            "ips-builder",
         }
         sha_v1 = cdata["profiles"]["baseline"]["prompt_sha256"]
         assert len(sha_v1) == 64

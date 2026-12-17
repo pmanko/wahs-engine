@@ -50,3 +50,10 @@ profiles:
       - overflow_lookup
       - guideline_kb
     preferred_chart_tokens: 32768
+  ips-builder:
+    label: "WAHS Summary Selection Helper (Chat 1)"
+    prompt: wahs-ips-builder
+    enrichers:
+      - temporal
+      - terminology_kb
+    preferred_chart_tokens: 16384
