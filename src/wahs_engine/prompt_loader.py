@@ -38,7 +38,11 @@ def load_prompt(
     base_dir = resolve_prompts_dir(prompts_dir)
     target = (base_dir / f"{slug}.txt").resolve()
     if target.parent != base_dir or not target.is_file():
-        raise FileNotFoundError(f"WAHS prompt file not found: {slug}.txt in {base_dir}")
+        fallback = (_DEFAULT_PROMPTS_DIR / f"{slug}.txt").resolve()
+        if base_dir != _DEFAULT_PROMPTS_DIR and fallback.parent == _DEFAULT_PROMPTS_DIR and fallback.is_file():
+            target = fallback
+        else:
+            raise FileNotFoundError(f"WAHS prompt file not found: {slug}.txt in {base_dir}")
     text = target.read_text(encoding="utf-8").strip()
     if not text:
         raise FileNotFoundError(f"WAHS prompt file is empty: {target}")

@@ -23,6 +23,7 @@ from .medlog import (
 )
 from .pipeline import EnricherPipeline
 from .schemas import OpenAIChatCompletionRequest, WahsRequestOptions
+from .selection import StreamingSelectionFilter, extract_proposed_selection
 from .tokenizers_registry import count_chat_messages_tokens, get_exact_token_counter
 
 
@@ -97,6 +98,7 @@ def build_x_wahs_envelope(
     suspected_upstream_truncation: bool = False,
     history_trimmed_turns: int = 0, enrichment_tokens: int = 0, enrichment_text: str = "",
     medlog_receipt: Optional[Mapping[str, Any]] = None,
+    proposed_selection: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     manifest, enricher_list = ctx.condensed.completeness_manifest or {}, [dict(e) for e in enrichers]
     ai_prov: Dict[str, Any] = {
@@ -135,6 +137,8 @@ def build_x_wahs_envelope(
     }
     if medlog_receipt:
         env["medlog"] = dict(medlog_receipt)
+    if proposed_selection is not None:
+        env["proposed_selection"] = dict(proposed_selection)
     if timings is not None:
         env["timings"] = timings
     return env
@@ -425,6 +429,9 @@ class SouthboundOpenAIClient:
         body = resp.json()
         choice0 = ((body.get("choices") or [{}])[0]) if isinstance(body, Mapping) else {}
         cleaned = clean_model_text(str(((choice0.get("message") if isinstance(choice0, Mapping) else {}) or {}).get("content") or ""))
+        proposed_selection: Optional[Dict[str, Any]] = None
+        if ctx.profile_id == "ips-builder":
+            cleaned, proposed_selection = extract_proposed_selection(cleaned, ctx.citation_map)
         usage = dict(body.get("usage") or {}) if isinstance(body, Mapping) and isinstance(body.get("usage"), Mapping) else {}
         up_ptoks = int(usage.get("prompt_tokens") or 0)
         t_obj = body.get("timings") if isinstance(body, Mapping) and isinstance(body.get("timings"), Mapping) else {}
@@ -445,6 +452,7 @@ class SouthboundOpenAIClient:
             suspected_upstream_truncation=bool(up_ptoks > 0 and exact_toks >= 1024 and up_ptoks < int(exact_toks * 0.85)),
             history_trimmed_turns=trimmed, enrichment_tokens=enr_toks, enrichment_text=enr_text,
             medlog_receipt=receipt,
+            proposed_selection=proposed_selection,
         )
         self._emit_turn_medlog(
             receipt=receipt,
@@ -486,6 +494,7 @@ class SouthboundOpenAIClient:
         async def _sse() -> AsyncIterator[str]:
             cid, created, finish_reason, up_usage = f"chatcmpl-wahs-{uuid.uuid4().hex[:12]}", int(time.time()), "stop", {}
             stripper = _StreamingThinkStripper()
+            sel_filter = StreamingSelectionFilter() if ctx.profile_id == "ips-builder" else None
             answer_parts: List[str] = []
             role_chunk: Dict[str, Any] = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": requested_model, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}
             if options.emit_stream_events:
@@ -537,10 +546,14 @@ class SouthboundOpenAIClient:
                         finish_reason = str(ch["finish_reason"])
                     delta = (ch.get("delta") or {}) if isinstance(ch, Mapping) else {}
                     piece = stripper.feed(str(delta.get("content") or "") if isinstance(delta, Mapping) else "")
+                    if sel_filter is not None:
+                        piece = sel_filter.feed(piece)
                     if piece:
                         answer_parts.append(piece)
                         yield f"data: {json.dumps({'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': requested_model, 'choices': [{'index': 0, 'delta': {'content': piece}, 'finish_reason': None}]})}\n\n"
                 tail = stripper.flush()
+                if sel_filter is not None:
+                    tail = sel_filter.feed(tail) + sel_filter.flush()
                 if tail:
                     answer_parts.append(tail)
                     yield f"data: {json.dumps({'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': requested_model, 'choices': [{'index': 0, 'delta': {'content': tail}, 'finish_reason': None}]})}\n\n"
@@ -555,6 +568,9 @@ class SouthboundOpenAIClient:
             llm_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
             total_ms = round(prep_ms + llm_ms, 2)
             up_ptoks = int(up_usage.get("prompt_tokens") or 0)
+            proposed_selection: Optional[Dict[str, Any]] = None
+            if sel_filter is not None:
+                _, proposed_selection = extract_proposed_selection(sel_filter.raw_text, ctx.citation_map)
             x_wahs = build_x_wahs_envelope(
                 ctx=ctx, requested_model=requested_model, upstream_model=spec.upstream_model, options=options,
                 engine_version=self.settings.engine_version, enrichers=disclosures,
@@ -563,6 +579,7 @@ class SouthboundOpenAIClient:
                 suspected_upstream_truncation=bool(up_ptoks > 0 and exact_toks >= 1024 and up_ptoks < int(exact_toks * 0.85)),
                 history_trimmed_turns=trimmed, enrichment_tokens=enr_toks, enrichment_text=enr_text,
                 medlog_receipt=receipt,
+                proposed_selection=proposed_selection,
             )
             self._emit_turn_medlog(
                 receipt=receipt,
