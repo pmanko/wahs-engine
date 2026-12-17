@@ -13,7 +13,6 @@ _FENCE_RE = re.compile(
     r"```(?:wahs-selection|json)\s*(\{.*?\})\s*```",
     flags=re.DOTALL | re.IGNORECASE,
 )
-_INLINE_CITATION_RE = re.compile(r"\[(\d{1,4})\]")
 
 
 def _format_fhir_ref(resource_type: str, resource_id: str) -> Optional[str]:
@@ -29,6 +28,9 @@ def _format_fhir_ref(resource_type: str, resource_id: str) -> Optional[str]:
 
 
 _DEFAULT_MAX_MEMBERS_PER_CITATION = 3
+# Record types where every record in a folded series matters to the recipient: a school or
+# travel summary needs each dose of a vaccine series, not just the latest three.
+_FULL_HISTORY_RESOURCE_TYPES = frozenset({"Immunization", "AllergyIntolerance"})
 
 
 def expand_citations_to_refs(
@@ -41,13 +43,14 @@ def expand_citations_to_refs(
 
     For folded series (`memberIds` or `memberUuids`, stored chronologically oldest-first),
     keeps the entry's primary/latest ID plus up to `max_members_per_citation` most recent
-    member references so a specialist summary never balloons to hundreds of decades-old rows.
+    member references so a specialist summary never balloons to hundreds of decades-old
+    lab rows. Immunizations and allergies keep the full series.
     """
     valid_citations: List[int] = []
     seen_citations: set[int] = set()
     refs: List[str] = []
     seen_refs: set[str] = set()
-    cap = max(1, int(max_members_per_citation))
+    default_cap = max(1, int(max_members_per_citation))
 
     for raw_cid in citation_ids:
         try:
@@ -63,6 +66,7 @@ def expand_citations_to_refs(
         if not rtype or rtype in _SKIP_RESOURCE_TYPES:
             continue
 
+        cap = None if rtype in _FULL_HISTORY_RESOURCE_TYPES else default_cap
         entry_refs: List[str] = []
         primary_ref = _format_fhir_ref(rtype, str(entry.get("id") or entry.get("resourceUuid") or ""))
         if primary_ref:
@@ -72,7 +76,7 @@ def expand_citations_to_refs(
         if isinstance(members, Sequence) and not isinstance(members, (str, bytes)) and len(members) > 0:
             # memberIds are ordered chronologically (oldest first, newest last)
             for member_id in reversed(members):
-                if len(entry_refs) >= cap:
+                if cap is not None and len(entry_refs) >= cap:
                     break
                 ref = _format_fhir_ref(rtype, str(member_id))
                 if ref and ref not in entry_refs:
@@ -90,13 +94,27 @@ def expand_citations_to_refs(
     return valid_citations, refs
 
 
+def _bare_id(ref: str) -> str:
+    return ref.split("/", 1)[1] if "/" in ref else ref
+
+
 def extract_proposed_selection(
     raw_text: str,
     citation_map: Mapping[str, Mapping[str, Any]],
     *,
     default_purpose: str = "",
+    sensitive_lookup: Optional[Mapping[str, str]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
-    """Strip any fenced `wahs-selection` JSON block and expand citations via `citation_map`."""
+    """Strip any fenced `wahs-selection` JSON block and expand citations via `citation_map`.
+
+    Sensitivity is decided by `sensitive_lookup` (FHIR id -> category, built from code lists in
+    `sensitivity.py`), never by the model: any selected record found there is held back in
+    `sensitive_prompt_refs` instead of `include_refs`. Records the model marked as sensitive are
+    treated as ordinary candidates and classified the same way.
+
+    When the model returns no selection block, nothing is selected (`mode: no_change`) rather
+    than guessing from the citations in its prose.
+    """
     text = str(raw_text or "")
     parsed_obj: Optional[Dict[str, Any]] = None
     matched_span: Optional[Tuple[int, int]] = None
@@ -123,44 +141,45 @@ def extract_proposed_selection(
     if parsed_obj is not None:
         raw_mode = str(parsed_obj.get("mode") or "replace_selection").strip().lower()
         mode = raw_mode if raw_mode in _ALLOWED_MODES else "replace_selection"
-        raw_inc = parsed_obj.get("include_citations")
-        raw_sens = parsed_obj.get("sensitive_citations")
-        inc_cids, inc_refs = expand_citations_to_refs(
-            raw_inc if isinstance(raw_inc, Sequence) and not isinstance(raw_inc, (str, bytes)) else (),
-            citation_map,
-        )
-        sens_cids, sens_refs = expand_citations_to_refs(
-            raw_sens if isinstance(raw_sens, Sequence) and not isinstance(raw_sens, (str, bytes)) else (),
-            citation_map,
-        )
-        # Never auto-include a resource that was also flagged as sensitive
-        sens_set = set(sens_refs)
-        inc_refs = [r for r in inc_refs if r not in sens_set]
+        candidates: List[Any] = []
+        for key in ("include_citations", "sensitive_citations"):
+            raw = parsed_obj.get(key)
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                candidates.extend(raw)
+        cids, refs = expand_citations_to_refs(candidates, citation_map)
+        lookup = sensitive_lookup or {}
+        inc_refs: List[str] = []
+        sens_refs: List[str] = []
+        sens_categories: Dict[str, str] = {}
+        for ref in refs:
+            cat = lookup.get(_bare_id(ref))
+            if cat:
+                sens_refs.append(ref)
+                sens_categories[ref] = cat
+            else:
+                inc_refs.append(ref)
         proposed: Dict[str, Any] = {
             "purpose": str(parsed_obj.get("purpose") or default_purpose).strip(),
             "mode": mode,
-            "include_citations": inc_cids,
+            "include_citations": cids,
             "include_refs": inc_refs,
-            "sensitive_citations": sens_cids,
             "sensitive_prompt_refs": sens_refs,
+            "sensitive_categories": sens_categories,
             "summary_rationale": str(parsed_obj.get("summary_rationale") or "").strip(),
             "source": "structured_block",
         }
         return display_text, proposed
 
-    # Deterministic fallback when a smaller model omits the fenced JSON block:
-    # expand any clinical `[N]` citations referenced in the plain-language answer.
-    cited_nums = [int(m.group(1)) for m in _INLINE_CITATION_RE.finditer(display_text)]
-    inc_cids, inc_refs = expand_citations_to_refs(cited_nums, citation_map)
+    # No selection block: change nothing rather than guess from the citations in the prose
     return display_text, {
         "purpose": str(default_purpose or "").strip(),
-        "mode": "replace_selection",
-        "include_citations": inc_cids,
-        "include_refs": inc_refs,
-        "sensitive_citations": [],
+        "mode": "no_change",
+        "include_citations": [],
+        "include_refs": [],
         "sensitive_prompt_refs": [],
+        "sensitive_categories": {},
         "summary_rationale": "",
-        "source": "citation_fallback",
+        "source": "missing_block",
     }
 
 
