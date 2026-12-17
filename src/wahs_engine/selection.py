@@ -28,19 +28,26 @@ def _format_fhir_ref(resource_type: str, resource_id: str) -> Optional[str]:
     return f"{rtype}/{rid}"
 
 
+_DEFAULT_MAX_MEMBERS_PER_CITATION = 3
+
+
 def expand_citations_to_refs(
     citation_ids: Iterable[Any],
     citation_map: Mapping[str, Mapping[str, Any]],
+    *,
+    max_members_per_citation: int = _DEFAULT_MAX_MEMBERS_PER_CITATION,
 ) -> Tuple[List[int], List[str]]:
     """Expand integer `[N]` citations into verified, deduplicated `ResourceType/id` refs.
 
-    Folded series entries (`memberIds` or `memberUuids`) expand to every underlying
-    FHIR resource reference so models never need to copy 36-character UUIDs.
+    For folded series (`memberIds` or `memberUuids`, stored chronologically oldest-first),
+    keeps the entry's primary/latest ID plus up to `max_members_per_citation` most recent
+    member references so a specialist summary never balloons to hundreds of decades-old rows.
     """
     valid_citations: List[int] = []
     seen_citations: set[int] = set()
     refs: List[str] = []
     seen_refs: set[str] = set()
+    cap = max(1, int(max_members_per_citation))
 
     for raw_cid in citation_ids:
         try:
@@ -57,16 +64,19 @@ def expand_citations_to_refs(
             continue
 
         entry_refs: List[str] = []
+        primary_ref = _format_fhir_ref(rtype, str(entry.get("id") or entry.get("resourceUuid") or ""))
+        if primary_ref:
+            entry_refs.append(primary_ref)
+
         members = entry.get("memberIds") or entry.get("memberUuids")
         if isinstance(members, Sequence) and not isinstance(members, (str, bytes)) and len(members) > 0:
-            for member_id in members:
+            # memberIds are ordered chronologically (oldest first, newest last)
+            for member_id in reversed(members):
+                if len(entry_refs) >= cap:
+                    break
                 ref = _format_fhir_ref(rtype, str(member_id))
-                if ref:
+                if ref and ref not in entry_refs:
                     entry_refs.append(ref)
-        else:
-            ref = _format_fhir_ref(rtype, str(entry.get("id") or entry.get("resourceUuid") or ""))
-            if ref:
-                entry_refs.append(ref)
 
         if not entry_refs:
             continue

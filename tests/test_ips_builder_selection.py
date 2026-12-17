@@ -37,10 +37,25 @@ def test_expand_citations_to_refs_expands_member_ids_and_skips_patient():
     assert cids == [3, 4, 5]
     assert refs == [
         "Immunization/imm-mmr-1",
-        "Observation/obs-a1c-1",
+        "Observation/obs-a1c-latest",
         "Observation/obs-a1c-2",
+        "Observation/obs-a1c-1",
         "AllergyIntolerance/allergy-peanut",
     ]
+
+
+def test_expand_citations_to_refs_caps_large_folded_series_to_most_recent():
+    cmap = {
+        "7": {
+            "index": 7,
+            "resourceType": "Observation",
+            "id": "obs-20",
+            "memberIds": [f"obs-{i}" for i in range(1, 21)],
+        }
+    }
+    cids, refs = expand_citations_to_refs([7], cmap)
+    assert cids == [7]
+    assert refs == ["Observation/obs-20", "Observation/obs-19", "Observation/obs-18"]
 
 
 def test_extract_proposed_selection_parses_structured_block_and_protects_sensitive():
@@ -74,8 +89,9 @@ def test_extract_proposed_selection_falls_back_to_inline_citations():
     assert proposed["include_citations"] == [3, 4]
     assert proposed["include_refs"] == [
         "Immunization/imm-mmr-1",
-        "Observation/obs-a1c-1",
+        "Observation/obs-a1c-latest",
         "Observation/obs-a1c-2",
+        "Observation/obs-a1c-1",
     ]
 
 
