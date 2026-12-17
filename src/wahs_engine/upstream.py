@@ -24,6 +24,7 @@ from .medlog import (
 from .pipeline import EnricherPipeline
 from .schemas import OpenAIChatCompletionRequest, WahsRequestOptions
 from .selection import StreamingSelectionFilter, extract_proposed_selection
+from .sensitivity import build_sensitivity_lookup
 from .tokenizers_registry import count_chat_messages_tokens, get_exact_token_counter
 
 
@@ -431,7 +432,9 @@ class SouthboundOpenAIClient:
         cleaned = clean_model_text(str(((choice0.get("message") if isinstance(choice0, Mapping) else {}) or {}).get("content") or ""))
         proposed_selection: Optional[Dict[str, Any]] = None
         if ctx.profile_id == "ips-builder":
-            cleaned, proposed_selection = extract_proposed_selection(cleaned, ctx.citation_map)
+            cleaned, proposed_selection = extract_proposed_selection(
+                cleaned, ctx.citation_map, sensitive_lookup=build_sensitivity_lookup(ctx.extracted)
+            )
         usage = dict(body.get("usage") or {}) if isinstance(body, Mapping) and isinstance(body.get("usage"), Mapping) else {}
         up_ptoks = int(usage.get("prompt_tokens") or 0)
         t_obj = body.get("timings") if isinstance(body, Mapping) and isinstance(body.get("timings"), Mapping) else {}
@@ -570,7 +573,9 @@ class SouthboundOpenAIClient:
             up_ptoks = int(up_usage.get("prompt_tokens") or 0)
             proposed_selection: Optional[Dict[str, Any]] = None
             if sel_filter is not None:
-                _, proposed_selection = extract_proposed_selection(sel_filter.raw_text, ctx.citation_map)
+                _, proposed_selection = extract_proposed_selection(
+                    sel_filter.raw_text, ctx.citation_map, sensitive_lookup=build_sensitivity_lookup(ctx.extracted)
+                )
             x_wahs = build_x_wahs_envelope(
                 ctx=ctx, requested_model=requested_model, upstream_model=spec.upstream_model, options=options,
                 engine_version=self.settings.engine_version, enrichers=disclosures,

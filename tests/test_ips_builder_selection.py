@@ -58,41 +58,57 @@ def test_expand_citations_to_refs_caps_large_folded_series_to_most_recent():
     assert refs == ["Observation/obs-20", "Observation/obs-19", "Observation/obs-18"]
 
 
-def test_extract_proposed_selection_parses_structured_block_and_protects_sensitive():
+def test_expand_citations_to_refs_keeps_full_immunization_series():
+    cmap = {
+        "8": {
+            "index": 8,
+            "resourceType": "Immunization",
+            "id": "flu-11",
+            "memberIds": [f"flu-{i}" for i in range(1, 12)],
+        }
+    }
+    cids, refs = expand_citations_to_refs([8], cmap)
+    assert cids == [8]
+    assert len(refs) == 11
+    assert set(refs) == {f"Immunization/flu-{i}" for i in range(1, 12)}
+
+
+def test_extract_proposed_selection_uses_code_list_not_model_for_sensitivity():
     raw = (
         "For kindergarten enrollment, include MMR vaccine [3] and peanut allergy [5]. "
-        "Would you also like to include anxiety [6]?\n\n"
+        "Your anxiety record [6] was also found.\n\n"
         "```wahs-selection\n"
         '{"purpose": "Kindergarten enrollment", "mode": "replace_selection", '
-        '"include_citations": [3, 5, 6], "sensitive_citations": [6], '
+        '"include_citations": [3, 5, 6], "sensitive_citations": [5], '
         '"summary_rationale": "Selected immunizations and allergies."}\n'
         "```"
     )
-    display, proposed = extract_proposed_selection(raw, _sample_citation_map())
+    display, proposed = extract_proposed_selection(
+        raw, _sample_citation_map(), sensitive_lookup={"cond-anxiety": "mental_health"}
+    )
     assert "wahs-selection" not in display
     assert "kindergarten enrollment" in display.lower()
     assert proposed["source"] == "structured_block"
     assert proposed["purpose"] == "Kindergarten enrollment"
     assert proposed["mode"] == "replace_selection"
+    # The model's sensitive flag on the allergy is ignored; the code list decides
     assert proposed["include_refs"] == [
         "Immunization/imm-mmr-1",
         "AllergyIntolerance/allergy-peanut",
     ]
     assert proposed["sensitive_prompt_refs"] == ["Condition/cond-anxiety"]
+    assert proposed["sensitive_categories"] == {"Condition/cond-anxiety": "mental_health"}
 
 
-def test_extract_proposed_selection_falls_back_to_inline_citations():
+def test_extract_proposed_selection_changes_nothing_without_selection_block():
     raw = "Include MMR vaccine [3] and recent A1c series [4] for this visit."
     display, proposed = extract_proposed_selection(raw, _sample_citation_map())
     assert display == raw
-    assert proposed["source"] == "citation_fallback"
-    assert proposed["include_citations"] == [3, 4]
-    assert proposed["include_refs"] == [
-        "Immunization/imm-mmr-1",
-        "Observation/obs-a1c-latest",
-        "Observation/obs-a1c-2",
-        "Observation/obs-a1c-1",
-    ]
+    assert proposed["source"] == "missing_block"
+    assert proposed["mode"] == "no_change"
+    assert proposed["include_citations"] == []
+    assert proposed["include_refs"] == []
+    assert proposed["sensitive_prompt_refs"] == []
 
 
 def test_streaming_selection_filter_suppresses_split_fence():
@@ -139,6 +155,23 @@ def _sample_bundle() -> Dict[str, Any]:
                     "code": {"text": "Peanut allergy"},
                 }
             },
+            {
+                "resource": {
+                    "resourceType": "Condition",
+                    "id": "cond-anx-1",
+                    "clinicalStatus": {"coding": [{"code": "active"}]},
+                    "onsetDateTime": "2023-03-02",
+                    "code": {
+                        "coding": [
+                            {
+                                "system": "http://hl7.org/fhir/sid/icd-10-cm",
+                                "code": "F41.9",
+                                "display": "Anxiety disorder, unspecified",
+                            }
+                        ]
+                    },
+                }
+            },
         ],
     }
 
@@ -153,7 +186,7 @@ def test_ips_builder_profile_buffered_and_streaming_contract():
     def _find_clinical_cids(prompt_text: str) -> list[int]:
         cids: list[int] = []
         for line in prompt_text.splitlines():
-            if "DTaP" in line or "Peanut" in line:
+            if "DTaP" in line or "Peanut" in line or "Anxiety" in line:
                 if line.startswith("[") and "]" in line:
                     cid_str = line[1 : line.index("]")]
                     if cid_str.isdigit():
@@ -165,14 +198,15 @@ def test_ips_builder_profile_buffered_and_streaming_contract():
         sys_prompt = body["messages"][0]["content"]
         cids = _find_clinical_cids(sys_prompt)
         reply = (
-            f"For school enrollment, include your DTaP vaccine [{cids[0]}] and peanut allergy [{cids[1]}].\n\n"
+            "For school enrollment, include your DTaP vaccine and peanut allergy "
+            + " ".join(f"[{c}]" for c in cids)
+            + ".\n\n"
             "```wahs-selection\n"
             + json.dumps(
                 {
                     "purpose": "School enrollment",
                     "mode": "replace_selection",
                     "include_citations": cids,
-                    "sensitive_citations": [],
                     "summary_rationale": "Selected school immunizations and allergies.",
                 }
             )
@@ -242,6 +276,9 @@ def test_ips_builder_profile_buffered_and_streaming_contract():
             "Immunization/imm-dtap-1",
             "AllergyIntolerance/allergy-peanut",
         }
+        # The anxiety condition was selected by the model but held back by the code list
+        assert ps["sensitive_prompt_refs"] == ["Condition/cond-anx-1"]
+        assert ps["sensitive_categories"] == {"Condition/cond-anx-1": "mental_health"}
 
         # Streaming call
         sresp = client.post(
@@ -277,3 +314,4 @@ def test_ips_builder_profile_buffered_and_streaming_contract():
             "Immunization/imm-dtap-1",
             "AllergyIntolerance/allergy-peanut",
         }
+        assert final_selection["sensitive_prompt_refs"] == ["Condition/cond-anx-1"]
