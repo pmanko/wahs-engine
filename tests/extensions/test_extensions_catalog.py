@@ -201,3 +201,5 @@ def test_overflow_lookup_preserves_multi_component_diagnostic_panel_without_220_
     )
     assert tight is not None
     assert tight.token_count <= 160
+    assert "Creatinine [Mass/volume] in Serum or Plasma: 2.05 mg/dL" in tight.prompt_block
+    assert "Glomerular filtration rate/1.73 sq M: 44 mL/min/{1.73_m2}" in tight.prompt_block

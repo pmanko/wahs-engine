@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from wahs_core.extractors import ClinicalItem, ExtractedChart, extract_bundle
 from wahs_core.ports import EnrichmentDisclosure, EnrichmentInput, EnrichmentOutput
@@ -200,6 +200,55 @@ def _covered_uuids(citation_map: Mapping[str, Dict[str, Any]]) -> Tuple[Set[str]
     return covered, max_idx
 
 
+def _fit_recovery_line_to_budget(
+    heading: str,
+    lines: Sequence[str],
+    prefix_tag: str,
+    snippet: str,
+    term_gain: Mapping[str, float],
+    max_tokens: int,
+    token_counter: Callable[[str], int],
+) -> Optional[str]:
+    """Fit a recovered record line into remaining token budget, preserving top-matched subcomponents first."""
+    cand = f"{prefix_tag}{snippet}"
+    if token_counter("\n".join([heading, *lines, cand])) <= max_tokens:
+        return cand
+    base_used = token_counter("\n".join([heading, *lines]))
+    if max_tokens - base_used < 56:
+        return None
+    if ": " in snippet and "; " in snippet:
+        hdr, rest = snippet.split(": ", 1)
+        parts = [p.strip() for p in rest.split("; ") if p.strip()]
+        if len(parts) > 1:
+            ranked = sorted(
+                enumerate(parts),
+                key=lambda iv: (-sum(term_gain.get(t, 0.0) for t in set(_tokenize_overflow(iv[1]))), iv[0]),
+            )
+            kept_idx: List[int] = []
+            for idx, _ in ranked:
+                trial_idx = sorted(kept_idx + [idx])
+                rem_n = len(parts) - len(trial_idx)
+                tail = f"; ... (+{rem_n} more)" if rem_n > 0 else ""
+                trial_line = f"{prefix_tag}{hdr}: " + "; ".join(parts[i] for i in trial_idx) + tail
+                if token_counter("\n".join([heading, *lines, trial_line])) <= max_tokens:
+                    kept_idx.append(idx)
+            if kept_idx:
+                kept_idx.sort()
+                rem_n = len(parts) - len(kept_idx)
+                tail = f"; ... (+{rem_n} more)" if rem_n > 0 else ""
+                return f"{prefix_tag}{hdr}: " + "; ".join(parts[i] for i in kept_idx) + tail
+    lo, hi, best = 80, len(snippet), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        trial_line = f"{prefix_tag}{snippet[:mid].rstrip()}..."
+        if token_counter("\n".join([heading, *lines, trial_line])) <= max_tokens:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return f"{prefix_tag}{snippet[:best].rstrip()}..." if best >= 80 else None
+
+
 class OmittedRecordRecoveryEnricher:
     """Recovers omitted structured records via IDF-weighted Okapi BM25 + terminology synonym/code overlap."""
 
@@ -291,11 +340,14 @@ class OmittedRecordRecoveryEnricher:
             return None
         scored.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
 
+        term_gain: Dict[str, float] = {
+            qt: w * math.log(1.0 + (n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5))
+            for qt, w in q_weights.items()
+        }
         heading = f"=== RECOVERED OMITTED CHART ITEMS ({omitted_count} omitted overall; cite as [N]) ==="
         lines: List[str] = []
         new_cits: Dict[str, Dict[str, Any]] = {}
         next_idx = max_idx + 1
-        top_oversized: Optional[Tuple[ClinicalItem, str, str, str]] = None
         for _, _dint, it in scored[:10]:
             ruuid = it.resource_uuid or (it.member_uuids[0] if it.member_uuids else "")
             if not ruuid:
@@ -304,13 +356,18 @@ class OmittedRecordRecoveryEnricher:
             if len(snippet) > _MAX_RECOVERY_SNIPPET_CHARS:
                 snippet = snippet[: _MAX_RECOVERY_SNIPPET_CHARS - 3].rstrip() + "..."
             dt_p = f"({it.date}) " if it.date else ""
-            cand_line = f"[{next_idx}] {dt_p}{snippet}"
-            trial = "\n".join([heading, *lines, cand_line])
-            if inp.token_counter(trial) > inp.max_tokens:
-                if top_oversized is None:
-                    top_oversized = (it, ruuid, dt_p, snippet)
+            fitted_line = _fit_recovery_line_to_budget(
+                heading,
+                lines,
+                f"[{next_idx}] {dt_p}",
+                snippet,
+                term_gain,
+                inp.max_tokens,
+                inp.token_counter,
+            )
+            if fitted_line is None:
                 continue
-            lines.append(cand_line)
+            lines.append(fitted_line)
             new_cits[str(next_idx)] = {
                 "index": next_idx,
                 "resourceType": it.resource_type,
@@ -322,31 +379,6 @@ class OmittedRecordRecoveryEnricher:
                 **({"memberIds": list(it.member_uuids)} if it.member_uuids else {}),
             }
             next_idx += 1
-
-        if not lines and top_oversized is not None:
-            it, ruuid, dt_p, snippet = top_oversized
-            lo, hi, best_len = 80, len(snippet), 0
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                cand = f"[{next_idx}] {dt_p}{snippet[:mid].rstrip()}..."
-                if inp.token_counter("\n".join([heading, cand])) <= inp.max_tokens:
-                    best_len = mid
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            if best_len >= 80:
-                trimmed = snippet[:best_len].rstrip() + "..."
-                lines.append(f"[{next_idx}] {dt_p}{trimmed}")
-                new_cits[str(next_idx)] = {
-                    "index": next_idx,
-                    "resourceType": it.resource_type,
-                    "id": ruuid,
-                    "source": it.source_org or "Overflow Recovery",
-                    "section": it.section,
-                    "date": it.date or "",
-                    "display": it.display or trimmed,
-                    **({"memberIds": list(it.member_uuids)} if it.member_uuids else {}),
-                }
 
         if not lines:
             return None
