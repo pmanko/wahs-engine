@@ -52,6 +52,7 @@ class ProfileDefinition:
     prompt: str
     enrichers: Tuple[str, ...] = ()
     preferred_chart_tokens: Optional[int] = None
+    max_dynamic_enrichment_tokens: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class ResolvedProfileConfig:
     prompt_sha256: str
     active_enrichers: Tuple[str, ...]
     preferred_chart_tokens: Optional[int]
+    max_dynamic_enrichment_tokens: Optional[int] = None
 
 
 _REGISTRY_CACHE: Dict[Tuple[str, int, int], ProfileRegistry] = {}
@@ -112,12 +114,17 @@ def load_profile_registry(profiles_path: Optional[Path | str] = None) -> Profile
         pref_toks = int(pref_raw) if pref_raw is not None else None
         if pref_toks is not None and pref_toks <= 0:
             raise ValueError(f"preferred_chart_tokens for profile {pid!r} must be positive or null")
+        dyn_raw = entry.get("max_dynamic_enrichment_tokens")
+        dyn_toks = int(dyn_raw) if dyn_raw is not None else None
+        if dyn_toks is not None and dyn_toks <= 0:
+            raise ValueError(f"max_dynamic_enrichment_tokens for profile {pid!r} must be positive or null")
         profiles_out[pid] = ProfileDefinition(
             id=pid,
             label=label,
             prompt=prompt,
             enrichers=tuple(enr_list),
             preferred_chart_tokens=pref_toks,
+            max_dynamic_enrichment_tokens=dyn_toks,
         )
 
     default_prof = str(raw.get("default_profile") or "baseline").strip()
@@ -220,6 +227,7 @@ def resolve_effective_profile(
         prompt_sha256=prompt_sha,
         active_enrichers=active_enrichers,
         preferred_chart_tokens=prof.preferred_chart_tokens,
+        max_dynamic_enrichment_tokens=prof.max_dynamic_enrichment_tokens,
     )
 
 
@@ -238,6 +246,7 @@ def serialize_profiles_catalog(settings: WahsEngineSettings) -> Dict[str, Any]:
             "prompt_sha256": prompt_sha,
             "enrichers": list(prof.enrichers),
             "preferred_chart_tokens": prof.preferred_chart_tokens,
+            "max_dynamic_enrichment_tokens": prof.max_dynamic_enrichment_tokens,
         }
     default_prof = reg.profiles[default_pid]
     default_target_budget = (

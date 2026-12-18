@@ -71,7 +71,11 @@ def test_operator_enabled_enrichers_wire_into_x_wahs_and_ai_provenance() -> None
         assert "temporal_trends" in ids
         assert "note_rag" in ids
         assert xw["ai_provenance"]["enrichers"] == xw["enrichers"]
-        assert "LONGITUDINAL QUANTITATIVE TRENDS" in captured[-1]["messages"][-1]["content"]
+        assert "LONGITUDINAL QUANTITATIVE TRENDS" in captured[-1]["messages"][0]["content"]
+        assert "LONGITUDINAL QUANTITATIVE TRENDS" not in captured[-1]["messages"][-1]["content"]
+        assert "RETRIEVED UNSEEN CLINICAL NOTE PASSAGES" in captured[-1]["messages"][-1]["content"]
+        assert xw["condensation"]["static_enrichment_tokens"] > 0
+        assert xw["condensation"]["dynamic_enrichment_tokens"] > 0
 
 
 MAURICE_PATH = Path("/Users/pmanko/code/hq/wahs/bundles/Maurice742_Auer97.json")

@@ -197,26 +197,24 @@ def _build_anchor_lines(
             f"Administrative/Device Date Warning: {', '.join(warn_parts)} - administrative/device record date, NOT a clinical visit."
         )
 
-    q_low = (question or "").lower()
-    if any(cue in q_low for cue in _VACCINE_TEMPORAL_CUES):
-        latest_imm: Dict[str, Tuple[str, ClinicalItem]] = {}
-        for it in extracted.items:
-            if it.section == "immunization" and it.status == "completed":
-                i_dt = _iso10(it.clinical_date or it.date)
-                if not i_dt:
-                    continue
-                k = (it.code or it.display).lower()
-                prev = latest_imm.get(k)
-                if prev is None or i_dt >= prev[0]:
-                    latest_imm[k] = (i_dt, it)
-        if latest_imm:
-            imm_parts: List[str] = []
-            for i_dt, i_it in sorted(latest_imm.values(), key=lambda x: x[0], reverse=True)[:5]:
-                days = max(0, (ref_dt - _dt.date.fromisoformat(i_dt)).days)
-                elapsed = f"{round(days / 365.25, 1)} years" if days >= 335 else f"{round(days / 30.44, 1)} months"
-                cit = f" [{cit_lookup[i_it.resource_uuid]}]" if i_it.resource_uuid in cit_lookup else ""
-                imm_parts.append(f"{i_it.display} last administered {i_dt}{cit} ({elapsed} before Chart Anchor {ref_iso})")
-            lines.append(f"Vaccine Elapsed Time vs Chart Anchor: {'; '.join(imm_parts)}")
+    latest_imm: Dict[str, Tuple[str, ClinicalItem]] = {}
+    for it in extracted.items:
+        if it.section == "immunization" and it.status == "completed":
+            i_dt = _iso10(it.clinical_date or it.date)
+            if not i_dt:
+                continue
+            k = (it.code or it.display).lower()
+            prev = latest_imm.get(k)
+            if prev is None or i_dt >= prev[0]:
+                latest_imm[k] = (i_dt, it)
+    if latest_imm:
+        imm_parts: List[str] = []
+        for i_dt, i_it in sorted(latest_imm.values(), key=lambda x: x[0], reverse=True)[:5]:
+            days = max(0, (ref_dt - _dt.date.fromisoformat(i_dt)).days)
+            elapsed = f"{round(days / 365.25, 1)} years" if days >= 335 else f"{round(days / 30.44, 1)} months"
+            cit = f" [{cit_lookup[i_it.resource_uuid]}]" if i_it.resource_uuid in cit_lookup else ""
+            imm_parts.append(f"{i_it.display} last administered {i_dt}{cit} ({elapsed} before Chart Anchor {ref_iso})")
+        lines.append(f"Vaccine Elapsed Time vs Chart Anchor: {'; '.join(imm_parts)}")
 
     return lines
 
@@ -252,7 +250,7 @@ def build_temporal_trends(
         seen_pts.add(dedup)
         grouped.setdefault((code_k, norm_u.lower()), []).append((pt, norm_v))
 
-    series_rows: List[Tuple[Tuple[int, int, str], str]] = []
+    series_rows: List[Tuple[Tuple[int, int, int, int, str], str]] = []
     multi_count = 0
     for (_ck, _uk), pts in grouped.items():
         concept = sorted({(p.concept or p.code or "Observation").strip() for p, _ in pts})[-1]
@@ -263,13 +261,17 @@ def build_temporal_trends(
         if len(pts) == 1:
             p0, v0 = pts[0]
             dt0 = _iso10(p0.date) or ""
+            abn_rank = 0 if p0.is_abnormal else 1
+            dt_int = int(dt0.replace("-", "")) if dt0 else 0
             cit = f" [{cit_lookup[p0.resource_uuid]}]" if p0.resource_uuid in cit_lookup else ""
             line = f"- {concept}: {_fmt_num(v0)}{u_sp} on {dt0}{cit} (n=1, single point - trend not supported)"
-            series_rows.append(((-overlap, 1, concept.lower()), line))
+            series_rows.append(((-overlap, 1, abn_rank, -dt_int, concept.lower()), line))
         else:
             ok, latest_known, fg, lg, fdt, ldt = _resolve_bounds(pts)
             vals = [v for _, v in pts]
             vmin, vmax = min(vals), max(vals)
+            abn_rank = 0 if any(p.is_abnormal for p, _ in lg) else 1
+            dt_int = int(ldt.replace("-", "")) if ldt else 0
             cites = "".join(f"[{i}]" for i in sorted({cit_lookup[p.resource_uuid] for p, _ in lg if p.resource_uuid in cit_lookup}))
             if ok:
                 multi_count += 1
@@ -280,7 +282,7 @@ def build_temporal_trends(
             else:
                 hval = f"latest {_fmt_num(lg[0][1])}{u_sp}" if latest_known else f"range {_fmt_num(vmin)}..{_fmt_num(vmax)}{u_sp}"
                 line = f"- {concept}: {hval} on {ldt}{cites} | window {fdt}..{ldt} (n={len(pts)}, tie-safe boundary - trend indeterminate)"
-            series_rows.append(((-overlap, 0, concept.lower()), line))
+            series_rows.append(((-overlap, 0, abn_rank, -dt_int, concept.lower()), line))
 
     for it in extracted.items:
         cmp_op = str((it.metadata or {}).get("comparator") or "").strip()
@@ -289,7 +291,8 @@ def build_temporal_trends(
             val_s = str((it.metadata or {}).get("value") or "")
             dt_s = it.date or "undated"
             ov = sum(1 for t in q_terms if t in (it.display or "").lower())
-            series_rows.append(((-ov, 0, (it.display or "").lower()), f"- {it.display}: {val_s} on {dt_s}{cit} (comparator threshold)"))
+            dt_int = int(dt_s[:10].replace("-", "")) if _iso10(dt_s) else 0
+            series_rows.append(((-ov, 0, 0, -dt_int, (it.display or "").lower()), f"- {it.display}: {val_s} on {dt_s}{cit} (comparator threshold)"))
 
     series_rows.sort(key=lambda pair: pair[0])
     heading = f"=== CHART TEMPORAL ANCHOR & LONGITUDINAL QUANTITATIVE TRENDS (anchor: {extracted.reference_date or 'undated'}) ==="

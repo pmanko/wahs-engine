@@ -366,6 +366,8 @@ class TerminologyConceptEnricher:
                 f"- Concurrent Active Antithrombotic + NSAID Classes: antithrombotic ({at_s}) co-listed with systemic NSAID ({ns_s})."
             )
 
+        # Static chart-level mode (empty question) includes all active meds up to cap and all vaccine groups
+        static_mode = not q_low
         for it, drow, cit in active_meds:
             if it.resource_uuid in overlap_covered_uuids:
                 continue
@@ -373,7 +375,7 @@ class TerminologyConceptEnricher:
             disp_low = (it.display or "").lower()
             is_brand_or_ciel = (ing not in disp_low) or any(c["system"] == "ciel" for c in _item_codings(it))
             matches_q = any(t in disp_low or t in ing or t in (drow["atc_class_name"] or "").lower() for t in q_tokens)
-            if is_brand_or_ciel or med_query or matches_q or len(active_meds) <= 8:
+            if static_mode or is_brand_or_ciel or med_query or matches_q or len(active_meds) <= 8:
                 codes_bits = [
                     *(f"RxNorm:{drow['rxcui_in']}" for _ in (1,) if drow["rxcui_in"]),
                     *(f"CIEL:{drow['ciel_id']}" for _ in (1,) if drow["ciel_id"]),
@@ -408,6 +410,7 @@ class TerminologyConceptEnricher:
             if vrow["cvx_code"] not in bucket["codes"]:
                 bucket["codes"].append(vrow["cvx_code"])
 
+        vac_entries: List[Tuple[int, str]] = []
         for vgrp, info in imm_groups.items():
             vrow = info["vrow"]
             sdoses = int(vrow["series_doses"] or 1)
@@ -420,16 +423,21 @@ class TerminologyConceptEnricher:
                     if r_check and r_check["vaccine_group"] == vgrp and len(it.member_uuids) > admin_cnt:
                         admin_cnt = len(it.member_uuids)
             incomplete_multidose = sdoses >= 2 and admin_cnt < sdoses
-            q_match = vac_query or any(t in vgrp.lower() for t in q_tokens)
+            q_match = static_mode or vac_query or any(t in vgrp.lower() for t in q_tokens)
             if q_match or incomplete_multidose:
                 cites = "".join(f"[{i}]" for i in sorted(set(info["cits"]))[:3])
                 dt_str = f" ({', '.join(dose_dates)})" if dose_dates else ""
                 cvx_tag = f"CVX:{','.join(info['codes'])}"
                 inc_note = f"; series incomplete ({admin_cnt}/{sdoses} doses)" if incomplete_multidose else ""
-                vac_lines.append(
-                    f"- Vaccine ({vgrp}, {cvx_tag}): {admin_cnt} administered{dt_str}"
-                    f"{(' ' + cites) if cites else ''} vs {sdoses}-dose adult schedule ({vrow['interval_summary']}){inc_note}."
+                vac_entries.append(
+                    (
+                        0 if incomplete_multidose else 1,
+                        f"- Vaccine ({vgrp}, {cvx_tag}): {admin_cnt} administered{dt_str}"
+                        f"{(' ' + cites) if cites else ''} vs {sdoses}-dose adult schedule ({vrow['interval_summary']}){inc_note}.",
+                    )
                 )
+        vac_entries.sort(key=lambda pair: (pair[0], pair[1]))
+        vac_lines = [line for _, line in vac_entries]
 
         # 3. Missing-Range Numeric Labs (STRICTLY only when Observation.referenceRange is absent)
         obs_item_by_uuid = {it.resource_uuid: it for it in inp.extracted.items if it.resource_uuid}
