@@ -301,3 +301,69 @@ def test_tier12_lossless_source_legend_and_active_device_folding() -> None:
     assert "Appliance for sleep apnea (8 records" in t2.chart_text
     dev_map = next(m for m in t2.mappings if m["resourceType"] == "Device")
     assert len(dev_map["memberUuids"]) == 8
+
+
+def test_tier2_newest_first_note_waterfilling_preserves_latest_discharge_summary() -> None:
+    discharge_txt = (
+        "Hospital course: admitted for acute kidney injury and hyperkalemia (K 5.6, eGFR 35). "
+        "DISCHARGE MEDICATION DIRECTIVES: HOLD lisinopril and spironolactone immediately; STOP naproxen."
+    )
+    entries: List[Dict[str, Any]] = [
+        {"resource": {"resourceType": "Patient", "id": "p-wf-rec", "name": [{"given": ["Jules"], "family": "Ng"}]}},
+        {"resource": {"resourceType": "MedicationRequest", "id": "med-lis", "status": "active", "authoredOn": "2025-01-01", "medicationCodeableConcept": {"text": "Lisinopril 10 MG Oral Tablet"}}},
+        {
+            "resource": {
+                "resourceType": "DocumentReference",
+                "id": "doc-latest-discharge",
+                "status": "current",
+                "date": "2026-02-06",
+                "type": {"text": "Discharge Summary"},
+                "content": [{"attachment": {"data": _b64(discharge_txt)}}],
+            }
+        },
+    ]
+    for i in range(18):
+        entries.append(
+            {
+                "resource": {
+                    "resourceType": "DocumentReference",
+                    "id": f"doc-old-{i:02d}",
+                    "status": "current",
+                    "date": f"2024-{(i % 12) + 1:02d}-10",
+                    "type": {"text": f"Routine Progress Note #{i}"},
+                    "content": [{"attachment": {"data": _b64(f"Routine outpatient visit #{i} with stable exam. " * 40)}}],
+                }
+            }
+        )
+    for j in range(40):
+        entries.append(
+            {
+                "resource": {
+                    "resourceType": "Procedure",
+                    "id": f"proc-old-{j:02d}",
+                    "status": "completed",
+                    "performedDateTime": f"2023-{(j % 12) + 1:02d}-15",
+                    "code": {"text": f"Historical screening procedure #{j}"},
+                }
+            }
+        )
+    bundle = {"resourceType": "Bundle", "type": "collection", "entry": entries}
+
+    # Even under tight Tier 2 budgets, the newest discharge summary stays 100% verbatim while UUID coverage stays monotonic
+    prev_cov: set[str] | None = None
+    for budget in (1200, 2400, 4096):
+        res = condense_bundle_to_budget(bundle, target_tokens=budget)
+        assert res.tier == 2
+        assert res.actual_tokens <= budget
+        assert "HOLD lisinopril and spironolactone immediately; STOP naproxen." in res.chart_text
+        h = res.compression_stats["rendered_note_horizons"]
+        assert h["doc-latest-discharge"] == len(discharge_txt)
+        cov = {
+            str(u)
+            for m in res.mappings
+            for u in ([m.get("resourceUuid")] + list(m.get("memberUuids") or []))
+            if u
+        }
+        if prev_cov is not None:
+            assert prev_cov.issubset(cov)
+        prev_cov = cov
