@@ -308,12 +308,15 @@ class BM25NotePassageEnricher:
             return None
 
         horizons = (inp.condensed.compression_stats or {}).get("rendered_note_horizons") or {}
+        compact_budget = inp.max_tokens <= 450
         rag_res = retrieve_clinical_note_passages(
             inp.extracted,
             inp.question,
             rendered_note_horizons=horizons,
             expand_terminology=True,
-            top_k=6,
+            chunk_words=90 if compact_budget else 160,
+            overlap_words=20 if compact_budget else 35,
+            top_k=3 if compact_budget else 6,
         )
         passages = rag_res.get("results") or []
         if not passages:

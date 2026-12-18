@@ -22,6 +22,7 @@ from wahs_core import CondensedChartResult, ExtractedChart, condense_bundle_to_b
 
 from .config import ModelSpec, WahsEngineSettings
 from .jwt_claims import VerifiedCallerIdentity
+from .pipeline import EnricherPipeline, split_static_dynamic_enrichers
 from .profile_registry import ResolvedProfileConfig, resolve_effective_profile
 from .prompt_loader import load_prompt
 from .schemas import ChartScope, WahsRequestOptions
@@ -226,6 +227,11 @@ class AssembledWahsContext:
     prompt_sha256: str = ""
     active_enrichers: Tuple[str, ...] = ()
     enrichment_resolved: bool = False
+    static_enricher_ids: Tuple[str, ...] = ()
+    static_enricher_disclosures: List[Dict[str, Any]] = field(default_factory=list)
+    static_enrichment_tokens: int = 0
+    static_enrichment_text: str = ""
+    max_dynamic_enrichment_tokens: Optional[int] = None
 
 
 def _canonical_sha256(obj: Any) -> str:
@@ -392,6 +398,7 @@ def _clone_context(ctx: AssembledWahsContext, *, cache_hit: bool, budget_request
     cloned = copy.copy(ctx)
     cloned.citation_map = copy.deepcopy(ctx.citation_map)
     cloned.notices, cloned.partial_datasets, cloned.cache_hit = list(ctx.notices), [dict(d) for d in ctx.partial_datasets], cache_hit
+    cloned.static_enricher_disclosures = [dict(d) for d in ctx.static_enricher_disclosures]
     if budget_requested is not _SENTINEL:
         cloned.budget_requested = budget_requested
     if budget_effective is not _SENTINEL:
@@ -408,6 +415,7 @@ def _clone_context(ctx: AssembledWahsContext, *, cache_hit: bool, budget_request
         cloned.prompt_sha256 = profile_cfg.prompt_sha256
         cloned.active_enrichers = profile_cfg.active_enrichers
         cloned.enrichment_resolved = True
+        cloned.max_dynamic_enrichment_tokens = profile_cfg.max_dynamic_enrichment_tokens
         if profile_cfg.preferred_chart_tokens is not None:
             cloned.preferred_chart_tokens = profile_cfg.preferred_chart_tokens
         elif spec_preferred_tokens is not _SENTINEL:
@@ -435,11 +443,17 @@ def _trimmed_turns_for_window(
 class WAHSBundleAssembler:
     """Assembles, scopes, caches, and condenses multi-dataset WAHS charts via `fhir-auth`."""
 
-    def __init__(self, settings: WahsEngineSettings, http_client: Optional[httpx.AsyncClient] = None) -> None:
+    def __init__(
+        self,
+        settings: WahsEngineSettings,
+        http_client: Optional[httpx.AsyncClient] = None,
+        pipeline: Optional[EnricherPipeline] = None,
+    ) -> None:
         self.settings, self._external_client, self._shared_client = settings, http_client, None
+        self._pipeline = pipeline
         self._dataset_cache: _BoundedLRUCache[Tuple[str, str, str], List[Dict[str, Any]]] = _BoundedLRUCache(settings.dataset_cache_max_entries, ttl_seconds=settings.cache_ttl_seconds, max_bytes=settings.dataset_cache_max_bytes)
         self._extracted_cache: _BoundedLRUCache[Tuple[str, str, str], Tuple[ExtractedChart, Dict[str, Any], str, Dict[str, Dict[str, Any]], str]] = _BoundedLRUCache(settings.prefix_cache_max_entries, ttl_seconds=settings.cache_ttl_seconds, max_bytes=settings.prefix_cache_max_bytes)
-        self._prefix_cache: _BoundedLRUCache[Tuple[str, str, str, str, str, str], AssembledWahsContext] = _BoundedLRUCache(settings.prefix_cache_max_entries, ttl_seconds=settings.cache_ttl_seconds, max_bytes=settings.prefix_cache_max_bytes)
+        self._prefix_cache: _BoundedLRUCache[Tuple[str, str, str, str, str, str, Tuple[str, ...]], AssembledWahsContext] = _BoundedLRUCache(settings.prefix_cache_max_entries, ttl_seconds=settings.cache_ttl_seconds, max_bytes=settings.prefix_cache_max_bytes)
         self._inflight_datasets: Dict[Tuple[str, str, str], asyncio.Task[Tuple[List[Dict[str, Any]], bool, Optional[str]]]] = {}
 
     def _get_http_client(self) -> httpx.AsyncClient:
@@ -801,8 +815,9 @@ class WAHSBundleAssembler:
             active_enrichers=profile_cfg.active_enrichers,
             max_enrichment_tokens=self.settings.max_enrichment_tokens,
         )
-        t0_key = (verified_sub, datasets_fingerprint, scope_only_hash, spec.tokenizer_family, profile_cfg.prompt_sha256, "tier0")
-        b_key = (verified_sub, datasets_fingerprint, scope_only_hash, spec.tokenizer_family, profile_cfg.prompt_sha256, str(budget_effective))
+        static_ids, _dynamic_ids = split_static_dynamic_enrichers(profile_cfg.active_enrichers)
+        t0_key = (verified_sub, datasets_fingerprint, scope_only_hash, spec.tokenizer_family, profile_cfg.prompt_sha256, "tier0", static_ids)
+        b_key = (verified_sub, datasets_fingerprint, scope_only_hash, spec.tokenizer_family, profile_cfg.prompt_sha256, str(budget_effective), static_ids)
         if cacheable and not force_refresh and not partial_fetch:
             cached_t0 = self._prefix_cache.get(t0_key)
             if cached_t0 is not None and cached_t0.condensed.actual_tokens <= budget_effective:
@@ -817,11 +832,23 @@ class WAHSBundleAssembler:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        def _render_sys(ct_text: str) -> str:
-            return f"{base_prompt}\n\n=== ACTIVE PATIENT: {extracted.patient_name} (DOB: {extracted.birth_date or 'unknown'}) ===\n=== CONDENSED CLINICAL RECORD ([1]..[N]) ===\n{ct_text}" + (f"\n\n{draft_block}" if draft_block else "")
+        src_by_uuid = {it.resource_uuid: (it.source_org or "Patient Record", it.section or "") for it in extracted.items}
 
-        upd_text = f"{condensed.chart_text.rstrip()}\n{partial_warn}" if partial_fetch else condensed.chart_text
-        sys_prompt = _render_sys(upd_text)
+        def _build_citation_map(cond_obj: CondensedChartResult) -> Dict[str, Dict[str, Any]]:
+            cmap: Dict[str, Dict[str, Any]] = {
+                str(m["index"]): {"index": m.get("index"), "resourceType": m.get("resourceType"), "id": str(m.get("resourceUuid") or ""), "source": src_by_uuid.get(str(m.get("resourceUuid") or ""), ("WA Health Summary", ""))[0], "section": src_by_uuid.get(str(m.get("resourceUuid") or ""), ("WA Health Summary", ""))[1], "date": m.get("date") or "", "display": m.get("text") or "", **({"memberIds": list(m["memberUuids"])} if m.get("memberUuids") else {})}
+                for m in (cond_obj.mappings or []) if isinstance(m, Mapping) and str(m.get("index") or "")
+            }
+            cmap.update(draft_cits)
+            return cmap
+
+        def _render_sys(ct_text: str, static_blk: str = "") -> str:
+            return (
+                f"{base_prompt}\n\n=== ACTIVE PATIENT: {extracted.patient_name} (DOB: {extracted.birth_date or 'unknown'}) ===\n"
+                f"=== CONDENSED CLINICAL RECORD ([1]..[N]) ===\n{ct_text}"
+                + (f"\n\n{draft_block}" if draft_block else "")
+                + (f"\n\n{static_blk}" if static_blk else "")
+            )
 
         eff_max_toks = int(requested_max_tokens) if requested_max_tokens is not None else int(spec.default_max_output_tokens)
         trimmed_turns = _trimmed_turns_for_window(
@@ -830,8 +857,39 @@ class WAHSBundleAssembler:
             spec=spec,
             effective_max_tokens=eff_max_toks,
         )
-        total_with_turns = count_chat_messages_tokens([{"role": "system", "content": sys_prompt}, *trimmed_turns], tokenizer_family=spec.tokenizer_family)
         limit_with_turns = spec.context_window - eff_max_toks
+
+        def _run_static_prefix_enrichers(cond_obj: CondensedChartResult, cmap: Dict[str, Dict[str, Any]], base_sys: str) -> Tuple[List[Dict[str, Any]], int, str]:
+            if not static_ids:
+                return [], 0, ""
+            if self._pipeline is None:
+                self._pipeline = EnricherPipeline(
+                    self.settings.enabled_enrichers,
+                    max_enrichment_tokens=self.settings.max_enrichment_tokens,
+                )
+            base_toks = count_chat_messages_tokens([{"role": "system", "content": base_sys}, *trimmed_turns], tokenizer_family=spec.tokenizer_family)
+            headroom = max(0, limit_with_turns - base_toks)
+            p_res = self._pipeline.run(
+                extracted=extracted,
+                condensed=cond_obj,
+                citation_map=cmap,
+                question="",
+                conversation=(),
+                headroom_tokens=headroom,
+                token_counter=counter,
+                active_ids=static_ids,
+                max_enrichment_tokens=self.settings.max_enrichment_tokens,
+                placement="system_prefix",
+            )
+            return p_res.disclosures, p_res.used_tokens, p_res.combined_block()
+
+        citation_map = _build_citation_map(condensed)
+        upd_text = f"{condensed.chart_text.rstrip()}\n{partial_warn}" if partial_fetch else condensed.chart_text
+        base_sys_prompt = _render_sys(upd_text)
+        static_disclosures, static_enr_tokens, static_enr_text = _run_static_prefix_enrichers(condensed, citation_map, base_sys_prompt)
+        sys_prompt = _render_sys(upd_text, static_enr_text)
+
+        total_with_turns = count_chat_messages_tokens([{"role": "system", "content": sys_prompt}, *trimmed_turns], tokenizer_family=spec.tokenizer_family)
         if total_with_turns > limit_with_turns and chart_target > 1:
             over = total_with_turns - limit_with_turns
             tighter_target = max(1, chart_target - over - 4)
@@ -839,8 +897,11 @@ class WAHSBundleAssembler:
                 condensed = condense_bundle_to_budget(extracted, target_tokens=tighter_target, token_counter=counter)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            citation_map = _build_citation_map(condensed)
             upd_text = f"{condensed.chart_text.rstrip()}\n{partial_warn}" if partial_fetch else condensed.chart_text
-            sys_prompt = _render_sys(upd_text)
+            base_sys_prompt = _render_sys(upd_text)
+            static_disclosures, static_enr_tokens, static_enr_text = _run_static_prefix_enrichers(condensed, citation_map, base_sys_prompt)
+            sys_prompt = _render_sys(upd_text, static_enr_text)
 
         manifest = {**condensed.completeness_manifest, "partial_fetch": partial_fetch, **({"partial_datasets": partial_list} if partial_fetch else {})}
         if partial_fetch:
@@ -849,15 +910,9 @@ class WAHSBundleAssembler:
         else:
             condensed = replace(condensed, completeness_manifest=manifest)
 
-        src_by_uuid = {it.resource_uuid: (it.source_org or "Patient Record", it.section or "") for it in extracted.items}
-        citation_map: Dict[str, Dict[str, Any]] = {
-            str(m["index"]): {"index": m.get("index"), "resourceType": m.get("resourceType"), "id": str(m.get("resourceUuid") or ""), "source": src_by_uuid.get(str(m.get("resourceUuid") or ""), ("WA Health Summary", ""))[0], "section": src_by_uuid.get(str(m.get("resourceUuid") or ""), ("WA Health Summary", ""))[1], "date": m.get("date") or "", "display": m.get("text") or "", **({"memberIds": list(m["memberUuids"])} if m.get("memberUuids") else {})}
-            for m in (condensed.mappings or []) if isinstance(m, Mapping) and str(m.get("index") or "")
-        }
-        citation_map.update(draft_cits)
         notices = [f"Partial record warning: FHIR fetch reached configured limit on {', '.join(str(p.get('source') or p.get('dataset_id') or '') for p in partial_list) or 'one or more datasets'}; completeness cannot be guaranteed."] if partial_fetch else []
 
-        s_hash = _canonical_sha256({"scope": scope_only_hash, "budget": budget_effective, "tokenizer_family": spec.tokenizer_family})
+        s_hash = _canonical_sha256({"scope": scope_only_hash, "budget": budget_effective, "tokenizer_family": spec.tokenizer_family, "static_enrichers": list(static_ids)})
         prefix_hash = hashlib.sha256(f"{verified_sub}:{sys_prompt}".encode("utf-8")).hexdigest()[:20]
         eff_pref = profile_cfg.preferred_chart_tokens if profile_cfg.preferred_chart_tokens is not None else spec.preferred_chart_tokens
         ctx = AssembledWahsContext(
@@ -867,6 +922,7 @@ class WAHSBundleAssembler:
             notices, False, dataset_cache_hits, dataset_fetches, options.target_budget_tokens, budget_effective,
             spec.context_window, eff_pref, clamp_reason, spec.tokenizer_family, partial_fetch, partial_list,
             profile_cfg.profile_id, profile_cfg.prompt_id, profile_cfg.prompt_sha256, profile_cfg.active_enrichers, True,
+            static_ids, static_disclosures, static_enr_tokens, static_enr_text, profile_cfg.max_dynamic_enrichment_tokens,
         )
         if cacheable and not partial_fetch:
             self._prefix_cache.put(b_key, _clone_context(ctx, cache_hit=False))

@@ -52,7 +52,7 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or WahsEngineSettings.from_env()
     pipeline = EnricherPipeline(cfg.enabled_enrichers, max_enrichment_tokens=cfg.max_enrichment_tokens)
-    assembler = WAHSBundleAssembler(cfg, http_client=fhir_http_client)
+    assembler = WAHSBundleAssembler(cfg, http_client=fhir_http_client, pipeline=pipeline)
     southbound = SouthboundOpenAIClient(cfg, http_client=llm_http_client, pipeline=pipeline)
     demo_registry: Optional[DemoBundleRegistry] = (
         DemoBundleRegistry(cfg.demo_bundles_dir)
@@ -177,26 +177,41 @@ def create_app(
     async def preview_context(req: WahsContextPreviewRequest, request: Request, response: Response) -> Dict[str, Any]:
         options, requested_model, ctx = await _assemble_request(req, request)
         spec = cfg.resolve_model_spec(requested_model)
-        enrichers_meta = []
-        enrichment_tokens = 0
-        enrichment_text = ""
+        static_discs = [dict(d) for d in (ctx.static_enricher_disclosures or ())]
+        static_toks = int(ctx.static_enrichment_tokens or 0)
+        static_txt = str(ctx.static_enrichment_text or "")
+        dyn_discs = []
+        dyn_toks = 0
+        dyn_txt = ""
         active_ids = ctx.active_enrichers if ctx.enrichment_resolved else (ctx.active_enrichers or pipeline.enabled_ids)
-        if active_ids:
+        remaining_ids = tuple(eid for eid in active_ids if eid not in set(ctx.static_enricher_ids or ()))
+        if remaining_ids:
             ctx = copy.copy(ctx)
             ctx.citation_map = copy.deepcopy(ctx.citation_map)
             turns = normalize_conversation_turns(req.messages)
             last_q = next((t["content"] for t in reversed(turns) if t["role"] == "user"), "")
             current_toks = count_chat_messages_tokens([{"role": "system", "content": ctx.system_prompt}, *turns], tokenizer_family=spec.tokenizer_family)
             headroom = max(0, int(spec.context_window) - int(spec.default_max_output_tokens) - current_toks)
+            eff_dyn_cap = (
+                min(int(cfg.max_enrichment_tokens), int(ctx.max_dynamic_enrichment_tokens))
+                if ctx.max_dynamic_enrichment_tokens is not None
+                else int(cfg.max_enrichment_tokens)
+            )
             p_res = await asyncio.to_thread(
                 pipeline.run, extracted=ctx.extracted, condensed=ctx.condensed, citation_map=ctx.citation_map,
                 question=last_q, conversation=turns, headroom_tokens=headroom,
                 token_counter=get_exact_token_counter(spec.tokenizer_family),
-                active_ids=active_ids, max_enrichment_tokens=cfg.max_enrichment_tokens,
+                active_ids=remaining_ids, max_enrichment_tokens=eff_dyn_cap, placement="turn_suffix",
             )
-            enrichers_meta = p_res.disclosures
-            enrichment_tokens = p_res.used_tokens
-            enrichment_text = p_res.combined_block()
+            dyn_discs = p_res.disclosures
+            dyn_toks = p_res.used_tokens
+            dyn_txt = p_res.combined_block()
+        by_id = {str(d.get("enricher_id") or ""): d for d in (*static_discs, *dyn_discs) if d.get("enricher_id")}
+        enrichers_meta = [by_id[eid] for eid in active_ids if eid in by_id] + [
+            d for d in (*static_discs, *dyn_discs) if str(d.get("enricher_id") or "") not in set(active_ids)
+        ]
+        enrichment_tokens = static_toks + dyn_toks
+        enrichment_text = "\n\n".join(b for b in (static_txt, dyn_txt) if b)
         response.headers["X-WAHS-Prefix-Hash"] = ctx.prefix_cache_key_hash
         return {
             "patient_id": ctx.patient_id, "patient_name": ctx.patient_name, "birth_date": ctx.birth_date,
@@ -207,6 +222,7 @@ def create_app(
                 ctx=ctx, requested_model=requested_model, upstream_model=spec.upstream_model,
                 options=options, engine_version=cfg.engine_version, enrichers=enrichers_meta,
                 enrichment_tokens=enrichment_tokens, enrichment_text=enrichment_text,
+                static_enrichment_tokens=static_toks, dynamic_enrichment_tokens=dyn_toks,
             ),
         }
 

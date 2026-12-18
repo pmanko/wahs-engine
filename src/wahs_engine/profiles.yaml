@@ -31,6 +31,26 @@ profiles:
       - note_rag
       - overflow_lookup
     preferred_chart_tokens: 16384
+  fast-enriched:
+    label: "WAHS Fast (4k + Prefix-Cached Enrichers)"
+    prompt: wahs-default
+    enrichers:
+      - temporal
+      - terminology_kb
+      - note_rag
+      - overflow_lookup
+    preferred_chart_tokens: 4096
+    max_dynamic_enrichment_tokens: 450
+  balanced-enriched:
+    label: "WAHS Balanced (8k + Prefix-Cached Enrichers)"
+    prompt: wahs-default
+    enrichers:
+      - temporal
+      - terminology_kb
+      - note_rag
+      - overflow_lookup
+    preferred_chart_tokens: 8192
+    max_dynamic_enrichment_tokens: 650
   core-enriched:
     label: "WAHS + Core Enrichers (Temporal, Terminology, RAG, Overflow)"
     prompt: wahs-default
@@ -40,6 +60,7 @@ profiles:
       - note_rag
       - overflow_lookup
     preferred_chart_tokens: 16384
+    max_dynamic_enrichment_tokens: 1100
   full-enriched:
     label: "WAHS + Core Enrichers + Public Guideline Snippets"
     prompt: wahs-default
@@ -50,6 +71,7 @@ profiles:
       - overflow_lookup
       - guideline_kb
     preferred_chart_tokens: 32768
+    max_dynamic_enrichment_tokens: 1500
   ips-builder:
     label: "WAHS Summary Selection Helper (Chat 1)"
     prompt: wahs-ips-builder

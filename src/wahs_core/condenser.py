@@ -79,8 +79,62 @@ def _span_phrase(dates: Sequence[Optional[str]]) -> Tuple[Optional[str], str]:
     if not valid:
         return None, ""
     if len(valid) == 1:
-        return valid[-1], f"recorded {valid[0]}"
-    return valid[-1], f"first recorded {valid[0]} through {valid[-1]}"
+        return valid[-1], valid[0]
+    return valid[-1], f"{valid[0]}..{valid[-1]}"
+
+
+def _build_source_alias_map(extracted: ExtractedChart) -> Dict[str, str]:
+    """Assign deterministic `S1..Sk` aliases to sources appearing >= 2 times across the chart."""
+    counts: Dict[str, int] = {}
+    for it in extracted.items:
+        if it.section in {"patient", "manifest"} or not it.source_org:
+            continue
+        counts[it.source_org] = counts.get(it.source_org, 0) + 1
+    repeated = sorted(org for org, cnt in counts.items() if cnt >= 2 and len(org) > 4)
+    return {org: f"S{idx}" for idx, org in enumerate(repeated, start=1)}
+
+
+def _compact_tier12_text(item: ClinicalItem, source_aliases: Mapping[str, str]) -> ClinicalItem:
+    """Losslessly compact Tier 1/2 line boilerplate while preserving all clinical values, dates, and UUIDs."""
+    if item.section in {"patient", "manifest", "clinical_note"}:
+        return item
+    txt = item.text
+    if item.source_org and item.source_org in source_aliases:
+        alias = source_aliases[item.source_org]
+        txt = txt.replace(f"source: {item.source_org}", f"src: {alias}")
+        txt = txt.replace(f"[source: {item.source_org}]", f"[{alias}]")
+        txt = txt.replace(f"facility: {item.source_org}", f"src: {alias}")
+    txt = re.sub(r",\s*(?:RxNorm|SNOMED|CVX):\s*[^,)]+", "", txt)
+    if item.section in {"condition_active", "condition_resolved"}:
+        txt = txt.replace(", verification: confirmed", "")
+        if item.date:
+            txt = txt.replace(f", onset: {item.date}", "")
+    if item.section in {"med_active", "med_historical"}:
+        txt = txt.replace(", type: prescribed", "")
+    # Compact verbose `status: active` while preserving `dose_status: administered` verbatim
+    txt = re.sub(r"(?<!dose_)status:\s*active\b", "active", txt)
+    txt = re.sub(r"\(\s*,\s*", "(", txt)
+    txt = re.sub(r",\s*\)", ")", txt)
+    txt = re.sub(r"\(\s*\)", "", txt).strip()
+    if txt == item.text:
+        return item
+    return ClinicalItem(
+        resource_type=item.resource_type,
+        resource_uuid=item.resource_uuid,
+        date=item.date,
+        clinical_date=item.clinical_date,
+        date_kind=item.date_kind,
+        section=item.section,
+        code=item.code,
+        display=item.display,
+        text=txt,
+        mandatory=item.mandatory,
+        status=item.status,
+        end_date=item.end_date,
+        source_org=item.source_org,
+        member_uuids=item.member_uuids,
+        metadata=item.metadata,
+    )
 
 
 def _fold_group_by_key(
@@ -242,6 +296,12 @@ def _build_tier1_items(extracted: ExtractedChart) -> Tuple[List[ClinicalItem], L
     folded_total += fc
     f_other, fc = _fold_observations_rle(other_obs)
     folded_total += fc
+    f_dev_act, fc = _fold_group_by_key(
+        devices_active,
+        key_fn=lambda x: ((x.code or x.display).lower(), x.status),
+        text_fn=lambda lat, grp, sp: f"Device: {lat.display} ({len(grp)} records{', ' + sp if sp else ''}, status: {lat.status})",
+    )
+    folded_total += fc
     f_dev_inact, fc = _fold_group_by_key(
         devices_inactive,
         key_fn=lambda x: ((x.code or x.display).lower(), x.status),
@@ -249,27 +309,34 @@ def _build_tier1_items(extracted: ExtractedChart) -> Tuple[List[ClinicalItem], L
     )
     folded_total += fc
 
-    mandatory_ips = patient + allergies + cond_active + med_active + devices_active + f_imms
-    optional_rle = (
-        notes
-        + enc_acuity
-        + careplans_active
-        + imaging
-        + f_lab_panels
-        + f_vitals
-        + f_labs
-        + f_med_hist
-        + f_cond_res
-        + f_procs
-        + allergies_inactive
-        + f_social
-        + f_survey_panels
-        + f_surveys
-        + f_other
-        + careplans_hist
-        + f_dev_inact
-        + f_enc_routine
-    )
+    source_aliases = _build_source_alias_map(extracted)
+    mandatory_ips = [
+        _compact_tier12_text(it, source_aliases)
+        for it in (patient + allergies + cond_active + med_active + f_dev_act + f_imms)
+    ]
+    optional_rle = [
+        _compact_tier12_text(it, source_aliases)
+        for it in (
+            notes
+            + enc_acuity
+            + careplans_active
+            + imaging
+            + f_lab_panels
+            + f_vitals
+            + f_labs
+            + f_med_hist
+            + f_cond_res
+            + f_procs
+            + allergies_inactive
+            + f_social
+            + f_survey_panels
+            + f_surveys
+            + f_other
+            + careplans_hist
+            + f_dev_inact
+            + f_enc_routine
+        )
+    ]
     return mandatory_ips, optional_rle, folded_total
 
 
@@ -502,6 +569,10 @@ def _build_completeness_manifest(
         parts.append(f"omitted_notes={omitted_notes_count}")
     if date_span:
         parts.append(f"date_span={date_span}")
+    source_aliases = _build_source_alias_map(extracted) if tier >= 1 else {}
+    if source_aliases:
+        legend = "; ".join(f"{alias}={org}" for org, alias in source_aliases.items())
+        parts.append(f"sources={legend}")
 
     manifest_item = ClinicalItem(
         resource_type="Bundle",

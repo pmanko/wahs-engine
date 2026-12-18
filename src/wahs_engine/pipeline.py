@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import logging
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from wahs_core.condenser import CondensedChartResult
 from wahs_core.extractors import ExtractedChart
@@ -13,12 +13,31 @@ from wahs_core.ports import ContextEnricher, EnrichmentInput
 
 logger = logging.getLogger(__name__)
 
+# Chart-static enrichers depend only on the assembled chart and are cached inside `messages[0]`.
+STATIC_ENRICHER_IDS: frozenset[str] = frozenset({"temporal", "temporal_trends", "terminology_kb"})
+
+
+def split_static_dynamic_enrichers(active_ids: Sequence[str]) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Partition enricher IDs into `(static_prefix_ids, dynamic_turn_ids)` preserving order."""
+    static_ids: List[str] = []
+    dynamic_ids: List[str] = []
+    for raw in active_ids or ():
+        eid = str(raw or "").strip()
+        if not eid:
+            continue
+        if eid in STATIC_ENRICHER_IDS:
+            static_ids.append(eid)
+        else:
+            dynamic_ids.append(eid)
+    return tuple(static_ids), tuple(dynamic_ids)
+
+
 ENRICHER_TOKEN_CAPS: Dict[str, int] = {
     "temporal": 450,
     "temporal_trends": 450,
     "terminology_kb": 550,
-    "note_rag": 1100,
-    "overflow_lookup": 550,
+    "note_rag": 800,
+    "overflow_lookup": 500,
     "guideline_kb": 500,
     "experimental.clinical_reconciliation": 550,
 }
@@ -67,6 +86,7 @@ class EnricherPipeline:
         token_counter: Callable[[str], int],
         active_ids: Optional[Sequence[str]] = None,
         max_enrichment_tokens: Optional[int] = None,
+        placement: str = "turn_suffix",
     ) -> PipelineResult:
         eff_ids = tuple(self.enabled_ids if active_ids is None else active_ids)
         if not eff_ids:
@@ -84,9 +104,20 @@ class EnricherPipeline:
         disclosures: List[Dict[str, Any]] = []
         added_citations: Dict[str, Dict[str, Any]] = {}
 
-        for enricher in self._resolve_instances(eff_ids):
+        instances = self._resolve_instances(eff_ids)
+        for idx, enricher in enumerate(instances):
             eid = getattr(enricher, "enricher_id", "")
-            per_cap = min(remaining, ENRICHER_TOKEN_CAPS.get(eid, 550))
+            base_cap = ENRICHER_TOKEN_CAPS.get(eid, 550)
+            pending_caps = [
+                ENRICHER_TOKEN_CAPS.get(getattr(e, "enricher_id", ""), 550)
+                for e in instances[idx:]
+            ]
+            sum_pending = sum(pending_caps)
+            if len(pending_caps) > 1 and sum_pending > remaining:
+                fair_share = int(remaining * (base_cap / max(1, sum_pending)))
+                per_cap = min(remaining, base_cap, max(120, fair_share))
+            else:
+                per_cap = min(remaining, base_cap)
             t0 = time.perf_counter()
             out = None
             if per_cap >= 32:
@@ -112,6 +143,7 @@ class EnricherPipeline:
                 disclosures.append(
                     {
                         **base_disc,
+                        "placement": placement,
                         "fired": False,
                         "tokens_used": 0,
                         "latency_ms": latency_ms,
@@ -124,6 +156,7 @@ class EnricherPipeline:
                 disclosures.append(
                     {
                         **base_disc,
+                        "placement": placement,
                         "fired": False,
                         "tokens_used": 0,
                         "latency_ms": latency_ms,
@@ -136,6 +169,7 @@ class EnricherPipeline:
             disclosures.append(
                 {
                     **out.disclosure.to_dict(),
+                    "placement": placement,
                     "fired": True,
                     "tokens_used": toks,
                     "latency_ms": latency_ms,

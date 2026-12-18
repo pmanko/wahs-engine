@@ -347,16 +347,24 @@ def test_profiles_endpoint_live_prompt_reload_prefix_invariance_and_422_gates(tm
             "terminology",
             "temporal-terminology",
             "rag-overflow",
+            "fast-enriched",
+            "balanced-enriched",
             "core-enriched",
             "full-enriched",
             "ips-builder",
         }
+        assert cdata["profiles"]["fast-enriched"]["preferred_chart_tokens"] == 4096
+        assert cdata["profiles"]["fast-enriched"]["max_dynamic_enrichment_tokens"] == 450
+        assert cdata["profiles"]["balanced-enriched"]["preferred_chart_tokens"] == 8192
+        assert cdata["profiles"]["balanced-enriched"]["max_dynamic_enrichment_tokens"] == 650
         sha_v1 = cdata["profiles"]["baseline"]["prompt_sha256"]
         assert len(sha_v1) == 64
 
-        # 1. Prefix-hash invariance across enricher toggles at fixed 32k budget and prompt inside 128k window
-        hashes: List[str] = []
-        for prof_name in ("baseline", "temporal", "terminology", "core-enriched", "full-enriched"):
+        # 1. Prefix-hash invariance:
+        #    (a) dynamic-only toggles share the exact same prefix hash as their static base
+        #    (b) multi-turn queries on enriched profiles reuse the exact same prefix hash (chart + static enrichers)
+        hashes_by_prof: Dict[str, str] = {}
+        for prof_name in ("baseline", "rag-overflow", "temporal", "terminology", "core-enriched", "full-enriched"):
             r = client.post(
                 "/v1/chat/completions",
                 json={
@@ -366,15 +374,31 @@ def test_profiles_endpoint_live_prompt_reload_prefix_invariance_and_422_gates(tm
                 },
             )
             assert r.status_code == 200, r.text
-            hashes.append(r.headers["X-WAHS-Prefix-Hash"])
+            hashes_by_prof[prof_name] = r.headers["X-WAHS-Prefix-Hash"]
             xw = r.json()["x_wahs"]
             assert xw["condensation"]["budget_effective"] == 32768
             assert xw["condensation"]["profile_id"] == prof_name
             assert xw["condensation"]["prompt_id"] == "wahs-default"
             assert xw["condensation"]["prompt_sha256"] == sha_v1[:12]
             assert xw["ai_provenance"]["prompt_sha256"] == sha_v1
-        assert len(set(hashes)) == 1, f"Prefix hash drifted across enricher toggles: {hashes}"
+        assert hashes_by_prof["baseline"] == hashes_by_prof["rag-overflow"]
+        assert hashes_by_prof["core-enriched"] == hashes_by_prof["full-enriched"]
+        assert hashes_by_prof["core-enriched"] != hashes_by_prof["baseline"]
         assert "System Prompt Version ONE" in captured[-1]["messages"][0]["content"]
+
+        # Turn 2 with a completely different question under core-enriched must reuse the exact cached prefix
+        r_turn2 = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "wahs-26b",
+                "messages": [{"role": "user", "content": "When was my last clinic visit and do I have any upcoming appointments?"}],
+                "wahs": {"fhir_bundle": bundle, "profile": "core-enriched", "target_budget_tokens": 32768},
+            },
+        )
+        assert r_turn2.status_code == 200
+        assert r_turn2.headers["X-WAHS-Prefix-Hash"] == hashes_by_prof["core-enriched"]
+        assert r_turn2.json()["x_wahs"]["condensation"]["cache_hit"] is True
+        assert captured[-1]["messages"][0]["content"] == captured[-2]["messages"][0]["content"]
 
         # 2. Live .txt prompt edit updates messages[0], prompt_sha256, and X-WAHS-Prefix-Hash without restart
         prompt_file.write_text("System Prompt Version TWO LIVE RELOADED: cite [1]..[N] and [K1].", encoding="utf-8")
@@ -391,7 +415,7 @@ def test_profiles_endpoint_live_prompt_reload_prefix_invariance_and_422_gates(tm
             },
         )
         assert r_reloaded.status_code == 200
-        assert r_reloaded.headers["X-WAHS-Prefix-Hash"] != hashes[0]
+        assert r_reloaded.headers["X-WAHS-Prefix-Hash"] != hashes_by_prof["baseline"]
         assert "System Prompt Version TWO LIVE RELOADED" in captured[-1]["messages"][0]["content"]
         assert r_reloaded.json()["x_wahs"]["ai_provenance"]["prompt_sha256"] == sha_v2
 
@@ -625,3 +649,79 @@ def test_maurice_auer_unseen_note_rag_latency_under_25ms() -> None:
     warm_ms = (time.perf_counter() - t_warm) * 1000.0
     assert out2 is not None and out2.token_count <= 1100
     assert warm_ms < 25.0, f"Expected cached note_rag < 25 ms on Maurice742_Auer97, got {warm_ms:.2f} ms (cold={cold_ms:.2f} ms)"
+
+
+def test_fast_and_balanced_profiles_prefix_cache_and_dynamic_caps() -> None:
+    bundle = _clinical_safety_bundle()
+    captured: List[Dict[str, Any]] = []
+
+    def llm_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-fast",
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Grounded [1]."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 3},
+            },
+        )
+
+    settings = WahsEngineSettings(allow_local_bundle_mode=True, default_context_window=131072)
+    app = create_app(settings, llm_http_client=httpx.AsyncClient(transport=httpx.MockTransport(llm_handler)))
+    with TestClient(app) as client:
+        for prof_name, expected_budget, expected_dyn_cap in (
+            ("fast-enriched", 4096, 450),
+            ("balanced-enriched", 8192, 650),
+        ):
+            r1 = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "wahs-26b",
+                    "messages": [{"role": "user", "content": "Did cardiology advise holding naproxen, and did I have a colonoscopy biopsy?"}],
+                    "wahs": {"fhir_bundle": bundle, "profile": prof_name, "target_budget_tokens": 900},
+                },
+            )
+            assert r1.status_code == 200, r1.text
+            xw1 = r1.json()["x_wahs"]
+            assert xw1["condensation"]["static_enrichment_tokens"] > 0
+            assert xw1["condensation"]["dynamic_enrichment_tokens"] <= expected_dyn_cap
+            by_id = {e["enricher_id"]: e for e in xw1["enrichers"]}
+            assert by_id["temporal"]["placement"] == "system_prefix"
+            assert by_id["terminology_kb"]["placement"] == "system_prefix"
+            assert by_id["note_rag"]["placement"] == "turn_suffix"
+            assert by_id["overflow_lookup"]["placement"] == "turn_suffix"
+            # Both dynamic enrichers should fire under proportional cap without starvation
+            assert by_id["note_rag"]["fired"] is True
+            assert by_id["overflow_lookup"]["fired"] is True
+            assert "CHART TEMPORAL ANCHOR" in captured[-1]["messages"][0]["content"]
+            assert "TERMINOLOGY & CLINICAL CONCEPT GROUNDING" in captured[-1]["messages"][0]["content"]
+            assert "CHART TEMPORAL ANCHOR" not in captured[-1]["messages"][-1]["content"]
+            assert "TERMINOLOGY & CLINICAL CONCEPT GROUNDING" not in captured[-1]["messages"][-1]["content"]
+
+            # Second turn with a different question reuses exact byte-identical system prefix
+            r2 = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "wahs-26b",
+                    "messages": [{"role": "user", "content": "What are my active medications?"}],
+                    "wahs": {"fhir_bundle": bundle, "profile": prof_name, "target_budget_tokens": 900},
+                },
+            )
+            assert r2.status_code == 200
+            assert r2.headers["X-WAHS-Prefix-Hash"] == r1.headers["X-WAHS-Prefix-Hash"]
+            assert r2.json()["x_wahs"]["condensation"]["cache_hit"] is True
+            assert captured[-1]["messages"][0]["content"] == captured[-2]["messages"][0]["content"]
+
+            # Default profile budget matches 4096 / 8192 when caller omits target_budget_tokens
+            r_def = client.post(
+                "/v1/wahs/context/preview",
+                json={
+                    "model": "wahs-26b",
+                    "messages": [{"role": "user", "content": "Summarize my record."}],
+                    "wahs": {"fhir_bundle": bundle, "profile": prof_name},
+                },
+            )
+            assert r_def.status_code == 200
+            assert r_def.json()["x_wahs"]["condensation"]["budget_effective"] == expected_budget

@@ -98,16 +98,25 @@ def build_x_wahs_envelope(
     exact_prompt_tokens: int = 0, upstream_prompt_tokens: int = 0, upstream_num_ctx: Optional[int] = None,
     suspected_upstream_truncation: bool = False,
     history_trimmed_turns: int = 0, enrichment_tokens: int = 0, enrichment_text: str = "",
+    static_enrichment_tokens: Optional[int] = None, dynamic_enrichment_tokens: Optional[int] = None,
     medlog_receipt: Optional[Mapping[str, Any]] = None,
     proposed_selection: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     manifest, enricher_list = ctx.condensed.completeness_manifest or {}, [dict(e) for e in enrichers]
+    eff_static_toks = int(ctx.static_enrichment_tokens if static_enrichment_tokens is None else static_enrichment_tokens)
+    eff_dynamic_toks = int(
+        max(0, int(enrichment_tokens) - eff_static_toks)
+        if dynamic_enrichment_tokens is None
+        else dynamic_enrichment_tokens
+    )
     ai_prov: Dict[str, Any] = {
         "resourceType": "Provenance", "profile": "http://hl7.org/fhir/uv/aitransparency/StructureDefinition/AI-Provenance",
         "recorded_model": upstream_model, "requested_model": requested_model,
         "engine": f"wahs-engine/{engine_version}",
         "profile_id": ctx.profile_id, "prompt_id": ctx.prompt_id, "prompt_sha256": ctx.prompt_sha256,
         "enrichment_tokens": int(enrichment_tokens),
+        "static_enrichment_tokens": eff_static_toks,
+        "dynamic_enrichment_tokens": eff_dynamic_toks,
         "enrichers": enricher_list, "human_review_required": True,
     }
     if medlog_receipt and medlog_receipt.get("output_event_id"):
@@ -119,6 +128,8 @@ def build_x_wahs_envelope(
             "tier": ctx.condensed.tier, "tier_name": ctx.condensed.tier_name,
             "profile_id": ctx.profile_id, "prompt_id": ctx.prompt_id, "prompt_sha256": ctx.prompt_sha256[:12],
             "enrichment_tokens": int(enrichment_tokens),
+            "static_enrichment_tokens": eff_static_toks,
+            "dynamic_enrichment_tokens": eff_dynamic_toks,
             "budget_tokens": ctx.condensed.target_tokens, "budget_effective": ctx.budget_effective or ctx.condensed.target_tokens,
             "budget_requested": ctx.budget_requested, "requested_budget_tokens": options.target_budget_tokens,
             "context_window": ctx.context_window, "preferred_chart_tokens": ctx.preferred_chart_tokens,
@@ -235,31 +246,55 @@ def prepare_upstream_messages(
         raise HTTPException(status_code=400, detail="messages must contain at least one non-empty user message.")
 
     messages: List[Dict[str, Any]] = [{"role": "system", "content": ctx.system_prompt}, *turns]
-    disclosures: List[Dict[str, Any]] = []
-    enrichment_tokens = 0
-    enrichment_text = ""
+    static_disclosures = [dict(d) for d in (ctx.static_enricher_disclosures or ())]
+    static_tokens = int(ctx.static_enrichment_tokens or 0)
+    static_text = str(ctx.static_enrichment_text or "")
+    dynamic_disclosures: List[Dict[str, Any]] = []
+    dynamic_tokens = 0
+    dynamic_text = ""
 
     active_ids = (
         ctx.active_enrichers
         if ctx.enrichment_resolved
         else (ctx.active_enrichers or (pipeline.enabled_ids if pipeline is not None else ()))
     )
-    if pipeline is not None and active_ids:
+    already_static = set(ctx.static_enricher_ids or ())
+    remaining_ids = tuple(eid for eid in active_ids if eid not in already_static)
+
+    if pipeline is not None and remaining_ids:
         counter = get_exact_token_counter(spec.tokenizer_family)
         min_toks = count_chat_messages_tokens([messages[0], messages[-1]], tokenizer_family=spec.tokenizer_family)
         headroom = max(0, spec.context_window - effective_max_tokens - min_toks)
         last_q = next((t["content"] for t in reversed(turns) if t["role"] == "user"), "")
+        eff_dyn_cap = max_enrichment_tokens
+        if ctx.max_dynamic_enrichment_tokens is not None:
+            eff_dyn_cap = (
+                min(int(eff_dyn_cap), int(ctx.max_dynamic_enrichment_tokens))
+                if eff_dyn_cap is not None
+                else int(ctx.max_dynamic_enrichment_tokens)
+            )
         p_res = pipeline.run(
             extracted=ctx.extracted, condensed=ctx.condensed, citation_map=ctx.citation_map,
             question=last_q, conversation=turns, headroom_tokens=headroom, token_counter=counter,
-            active_ids=active_ids, max_enrichment_tokens=max_enrichment_tokens,
+            active_ids=remaining_ids, max_enrichment_tokens=eff_dyn_cap, placement="turn_suffix",
         )
-        disclosures = p_res.disclosures
-        enrichment_tokens = p_res.used_tokens
+        dynamic_disclosures = p_res.disclosures
+        dynamic_tokens = p_res.used_tokens
         block = p_res.combined_block()
         if block:
-            enrichment_text = block
+            dynamic_text = block
             messages[-1] = {"role": messages[-1]["role"], "content": f"{messages[-1]['content']}\n\n{block}"}
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for d in (*static_disclosures, *dynamic_disclosures):
+        eid = str(d.get("enricher_id") or "")
+        if eid:
+            by_id[eid] = d
+    disclosures = [by_id[eid] for eid in active_ids if eid in by_id] + [
+        d for d in (*static_disclosures, *dynamic_disclosures) if str(d.get("enricher_id") or "") not in set(active_ids)
+    ]
+    enrichment_tokens = static_tokens + dynamic_tokens
+    enrichment_text = "\n\n".join(b for b in (static_text, dynamic_text) if b)
 
     exact_toks, trimmed = _trim_history_to_fit(
         messages, tokenizer_family=spec.tokenizer_family, context_window=spec.context_window, max_output_tokens=effective_max_tokens

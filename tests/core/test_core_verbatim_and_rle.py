@@ -243,3 +243,61 @@ def test_codings_openmrs_ciel_immunization_dose_status_and_note_horizons() -> No
     assert "status: completed" not in t2.chart_text
     h2 = t2.compression_stats["rendered_note_horizons"]["note-h1"]
     assert 0 <= h2 < full_note_len
+
+
+def test_tier12_lossless_source_legend_and_active_device_folding() -> None:
+    entries: List[Dict[str, Any]] = [
+        {"resource": {"resourceType": "Patient", "id": "p-compact", "name": [{"given": ["Sam"], "family": "Lee"}]}},
+        {"resource": {"resourceType": "Organization", "id": "org-1", "name": "Lawrence General Regional Medical Center"}},
+    ]
+    for i in range(6):
+        entries.append(
+            {
+                "resource": {
+                    "resourceType": "Condition",
+                    "id": f"cond-{i}",
+                    "clinicalStatus": {"coding": [{"code": "active"}]},
+                    "verificationStatus": {"coding": [{"code": "confirmed"}]},
+                    "onsetDateTime": f"202{i % 5}-01-10",
+                    "recorder": {"reference": "Organization/org-1"},
+                    "code": {"coding": [{"system": "http://snomed.info/sct", "code": f"1000{i}", "display": f"Condition {i}"}]},
+                }
+            }
+        )
+    for j in range(8):
+        entries.append(
+            {
+                "resource": {
+                    "resourceType": "Device",
+                    "id": f"dev-{j}",
+                    "status": "active",
+                    "manufactureDate": f"202{j % 5}-06-0{j + 1}",
+                    "type": {"coding": [{"system": "http://snomed.info/sct", "code": "706298007", "display": "Appliance for sleep apnea"}]},
+                }
+            }
+        )
+    # Add long note to force Tier 1/2
+    entries.append(
+        {
+            "resource": {
+                "resourceType": "DocumentReference",
+                "id": "doc-pad",
+                "status": "current",
+                "date": "2026-01-01",
+                "type": {"text": "Clinic Note"},
+                "content": [{"attachment": {"data": _b64("Detailed follow-up clinic narrative text. " * 120)}}],
+            }
+        }
+    )
+    bundle = {"resourceType": "Bundle", "type": "collection", "entry": entries}
+    t0 = condense_bundle_to_budget(bundle)
+    assert t0.tier == 0
+    assert "source: Lawrence General Regional Medical Center" in t0.chart_text
+
+    t2 = condense_bundle_to_budget(bundle, target_tokens=600)
+    assert t2.tier in {1, 2}
+    assert "sources=S1=Lawrence General Regional Medical Center" in t2.chart_text
+    assert "src: S1" in t2.chart_text
+    assert "Appliance for sleep apnea (8 records" in t2.chart_text
+    dev_map = next(m for m in t2.mappings if m["resourceType"] == "Device")
+    assert len(dev_map["memberUuids"]) == 8
