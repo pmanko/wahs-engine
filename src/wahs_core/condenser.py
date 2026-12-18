@@ -739,6 +739,7 @@ def condense_bundle_to_budget(
         extracted, active_ips, tier=2, tier_name="Budget-Packed Ledger",
         folded_items_count=folded_count, excerpted_notes_count=0, counter=counter,
     )
+    active_ips_toks = ips_toks
     if ips_toks > target_tokens:
         cand_ips = _strip_ips_code_qualifiers(mandatory_ips)
         _, _, _, _, toks_a = _assemble_render(
@@ -747,6 +748,7 @@ def condense_bundle_to_budget(
         )
         if toks_a <= target_tokens:
             active_ips = cand_ips
+            active_ips_toks = toks_a
         else:
             collapsed_ips = _collapse_ips_by_section(cand_ips)
             recs_b, man_b, text_b, maps_b, toks_b = _assemble_render(
@@ -769,16 +771,24 @@ def condense_bundle_to_budget(
     }
     optional_stubs: List[ClinicalItem] = []
     stub_excerpted_uuids: Set[str] = set()
+    total_note_body_tokens = 0
     for it in optional_rle:
         if it.section == "clinical_note":
             stub_it, did_ex = _render_note_at_horizon(it, 0)
             optional_stubs.append(stub_it)
             if did_ex and it.resource_uuid:
                 stub_excerpted_uuids.add(it.resource_uuid)
+                total_note_body_tokens += max(0, counter(it.text) - counter(stub_it.text))
         else:
             optional_stubs.append(it)
 
     ranked_optional = _rank_optional_balanced(optional_stubs)
+
+    # Reserve a strictly monotonic share of post-IPS headroom for newest-first note bodies so
+    # recent discharge summaries / clinical notes are never starved by 0-char stubs or old records.
+    avail_after_ips = max(0, target_tokens - active_ips_toks)
+    note_body_reserve = min(int(avail_after_ips * 0.28), total_note_body_tokens) if full_note_by_uuid else 0
+    phase1_budget = max(active_ips_toks, target_tokens - note_body_reserve)
 
     def _fit_prefix(k: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str, List[Dict[str, Any]], int]:
         chosen = sorted(
@@ -801,46 +811,48 @@ def condense_bundle_to_budget(
     best_k = 0
     while lo <= hi:
         mid = (lo + hi) // 2
-        if _fit_prefix(mid)[4] <= target_tokens:
+        if _fit_prefix(mid)[4] <= phase1_budget:
             best_k = mid
             lo = mid + 1
         else:
             hi = mid - 1
-    while best_k < len(ranked_optional) and _fit_prefix(best_k + 1)[4] <= target_tokens:
+    while best_k < len(ranked_optional) and _fit_prefix(best_k + 1)[4] <= phase1_budget:
         best_k += 1
-    while best_k > 0 and _fit_prefix(best_k)[4] > target_tokens:
+    while best_k > 0 and _fit_prefix(best_k)[4] > phase1_budget:
         best_k -= 1
 
     accepted_opt = list(ranked_optional[:best_k])
-    included_note_positions = [
-        idx for idx, x in enumerate(accepted_opt) if x.resource_uuid and x.resource_uuid in full_note_by_uuid
-    ]
+    included_note_positions = sorted(
+        (idx for idx, x in enumerate(accepted_opt) if x.resource_uuid and x.resource_uuid in full_note_by_uuid),
+        key=lambda idx: (
+            _date_sort_key(full_note_by_uuid[accepted_opt[idx].resource_uuid].date),
+            accepted_opt[idx].resource_uuid,
+        ),
+        reverse=True,
+    )
 
     if included_note_positions:
-        max_note_chars = max(
-            len(
-                str(
-                    full_note_by_uuid[accepted_opt[idx].resource_uuid].metadata.get("full_text")
-                    or full_note_by_uuid[accepted_opt[idx].resource_uuid].text
-                    or ""
-                ).strip()
-            )
+        note_full_lens = [
+            _note_full_len(full_note_by_uuid[accepted_opt[idx].resource_uuid])
             for idx in included_note_positions
-        )
+        ]
+        total_included_chars = sum(note_full_lens)
 
-        def _render_notes_at_cap(cap_chars: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str, List[Dict[str, Any]], int, Dict[str, int]]:
+        def _render_notes_sequential(char_budget: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str, List[Dict[str, Any]], int, Dict[str, int]]:
             cand = list(accepted_opt)
             ex_cnt = 0
             horizons: Dict[str, int] = {}
-            for idx in included_note_positions:
+            rem = max(0, int(char_budget))
+            for idx, flen in zip(included_note_positions, note_full_lens):
                 uid = accepted_opt[idx].resource_uuid
                 full_note = full_note_by_uuid[uid]
-                flen = _note_full_len(full_note)
-                rendered_note, did_ex = _render_note_at_horizon(full_note, cap_chars)
+                alloc = min(flen, rem)
+                rem -= alloc
+                rendered_note, did_ex = _render_note_at_horizon(full_note, alloc)
                 cand[idx] = rendered_note
                 if did_ex:
                     ex_cnt += 1
-                    horizons[uid] = min(flen, max(0, cap_chars))
+                    horizons[uid] = alloc
                 else:
                     horizons[uid] = flen
             cand_sorted = sorted(cand, key=lambda x: (_date_sort_key(x.date), x.resource_uuid), reverse=True)
@@ -855,7 +867,7 @@ def condense_bundle_to_budget(
             )
             return recs_c, man_c, text_c, maps_c, toks_c, horizons
 
-        recs_full, man_full, text_full, maps_full, toks_full, h_full = _render_notes_at_cap(max_note_chars)
+        recs_full, man_full, text_full, maps_full, toks_full, h_full = _render_notes_sequential(total_included_chars)
         if toks_full <= target_tokens:
             return _make_result(
                 extracted=extracted, tier=2, target_tokens=target_tokens, actual_tokens=toks_full,
@@ -863,18 +875,18 @@ def condense_bundle_to_budget(
                 rendered_note_horizons=h_full,
             )
 
-        lo_c, hi_c = 0, max(0, max_note_chars - 1)
+        lo_c, hi_c = 0, max(0, total_included_chars - 1)
         best_c = 0
         while lo_c <= hi_c:
             mid_c = (lo_c + hi_c) // 2
-            if _render_notes_at_cap(mid_c)[4] <= target_tokens:
+            if _render_notes_sequential(mid_c)[4] <= target_tokens:
                 best_c = mid_c
                 lo_c = mid_c + 1
             else:
                 hi_c = mid_c - 1
-        while best_c > 0 and _render_notes_at_cap(best_c)[4] > target_tokens:
+        while best_c > 0 and _render_notes_sequential(best_c)[4] > target_tokens:
             best_c -= 1
-        recs2, man2, text2, maps2, toks2, h2 = _render_notes_at_cap(best_c)
+        recs2, man2, text2, maps2, toks2, h2 = _render_notes_sequential(best_c)
         return _make_result(
             extracted=extracted, tier=2, target_tokens=target_tokens, actual_tokens=toks2,
             chart_text=text2, recs=recs2, mappings=maps2, manifest=man2,
