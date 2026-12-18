@@ -787,7 +787,7 @@ def condense_bundle_to_budget(
     # Reserve a strictly monotonic share of post-IPS headroom for newest-first note bodies so
     # recent discharge summaries / clinical notes are never starved by 0-char stubs or old records.
     avail_after_ips = max(0, target_tokens - active_ips_toks)
-    note_body_reserve = min(int(avail_after_ips * 0.28), total_note_body_tokens) if full_note_by_uuid else 0
+    note_body_reserve = min(int(avail_after_ips * 0.15), total_note_body_tokens) if full_note_by_uuid else 0
     phase1_budget = max(active_ips_toks, target_tokens - note_body_reserve)
 
     def _fit_prefix(k: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str, List[Dict[str, Any]], int]:
