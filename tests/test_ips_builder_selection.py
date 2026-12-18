@@ -315,3 +315,25 @@ def test_ips_builder_profile_buffered_and_streaming_contract():
             "AllergyIntolerance/allergy-peanut",
         }
         assert final_selection["sensitive_prompt_refs"] == ["Condition/cond-anx-1"]
+
+
+def test_extract_proposed_selection_excludes_free_text_clinical_notes_but_keeps_lab_panels():
+    cmap = {
+        "3": {"index": 3, "resourceType": "Immunization", "id": "imm-1"},
+        "9": {"index": 9, "resourceType": "DocumentReference", "id": "doc-hp-1"},
+        "10": {"index": 10, "resourceType": "DiagnosticReport", "id": "dr-hp-note-1"},
+        "11": {"index": 11, "resourceType": "DiagnosticReport", "id": "dr-bmp-panel-1"},
+    }
+    raw = (
+        "Selected your immunization [3] and metabolic panel [11].\n\n"
+        "```wahs-selection\n"
+        '{"purpose": "School enrollment", "mode": "replace_selection", '
+        '"include_citations": [3, 9, 10, 11], "summary_rationale": "Selected records."}\n'
+        "```"
+    )
+    _, proposed = extract_proposed_selection(raw, cmap, exclude_ids={"dr-hp-note-1"})
+    assert proposed["include_refs"] == [
+        "Immunization/imm-1",
+        "DiagnosticReport/dr-bmp-panel-1",
+    ]
+    assert proposed["excluded_note_count"] == 1
