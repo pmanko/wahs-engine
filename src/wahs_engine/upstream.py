@@ -293,6 +293,20 @@ def _build_southbound_payload(
     return payload
 
 
+def _clinical_note_ids(extracted: Any) -> set[str]:
+    out: set[str] = set()
+    if extracted is None:
+        return out
+    for note in getattr(extracted, "notes", ()) or ():
+        rid = getattr(note, "resource_uuid", None)
+        if rid:
+            out.add(str(rid))
+        for m in getattr(note, "member_uuids", ()) or ():
+            if m:
+                out.add(str(m))
+    return out
+
+
 class SouthboundOpenAIClient:
     """Stateless OpenAI `/v1` client forwarding `messages[0]` chart prefix + conversation."""
 
@@ -433,7 +447,10 @@ class SouthboundOpenAIClient:
         proposed_selection: Optional[Dict[str, Any]] = None
         if ctx.profile_id == "ips-builder":
             cleaned, proposed_selection = extract_proposed_selection(
-                cleaned, ctx.citation_map, sensitive_lookup=build_sensitivity_lookup(ctx.extracted)
+                cleaned,
+                ctx.citation_map,
+                sensitive_lookup=build_sensitivity_lookup(ctx.extracted),
+                exclude_ids=_clinical_note_ids(ctx.extracted),
             )
         usage = dict(body.get("usage") or {}) if isinstance(body, Mapping) and isinstance(body.get("usage"), Mapping) else {}
         up_ptoks = int(usage.get("prompt_tokens") or 0)
@@ -574,7 +591,10 @@ class SouthboundOpenAIClient:
             proposed_selection: Optional[Dict[str, Any]] = None
             if sel_filter is not None:
                 _, proposed_selection = extract_proposed_selection(
-                    sel_filter.raw_text, ctx.citation_map, sensitive_lookup=build_sensitivity_lookup(ctx.extracted)
+                    sel_filter.raw_text,
+                    ctx.citation_map,
+                    sensitive_lookup=build_sensitivity_lookup(ctx.extracted),
+                    exclude_ids=_clinical_note_ids(ctx.extracted),
                 )
             x_wahs = build_x_wahs_envelope(
                 ctx=ctx, requested_model=requested_model, upstream_model=spec.upstream_model, options=options,

@@ -7,7 +7,7 @@ import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 _ALLOWED_MODES = frozenset({"replace_selection", "add_to_selection", "remove_from_selection"})
-_SKIP_RESOURCE_TYPES = frozenset({"Patient", "CompletenessManifest", "Manifest", "System"})
+_SKIP_RESOURCE_TYPES = frozenset({"Patient", "CompletenessManifest", "Manifest", "System", "DocumentReference"})
 _FENCE_OPEN = "```wahs-selection"
 _FENCE_RE = re.compile(
     r"```(?:wahs-selection|json)\s*(\{.*?\})\s*```",
@@ -104,8 +104,13 @@ def extract_proposed_selection(
     *,
     default_purpose: str = "",
     sensitive_lookup: Optional[Mapping[str, str]] = None,
+    exclude_ids: Optional[Iterable[str]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Strip any fenced `wahs-selection` JSON block and expand citations via `citation_map`.
+
+    Free-text clinical notes (`DocumentReference` and any IDs in `exclude_ids`, such as
+    note-bearing `DiagnosticReport`s from `extracted.notes`) are dropped from Chat 1
+    selection so summaries stay strictly structured at this stage.
 
     Sensitivity is decided by `sensitive_lookup` (FHIR id -> category, built from code lists in
     `sensitivity.py`), never by the model: any selected record found there is held back in
@@ -147,12 +152,18 @@ def extract_proposed_selection(
             if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
                 candidates.extend(raw)
         cids, refs = expand_citations_to_refs(candidates, citation_map)
+        excluded_bare = {_bare_id(str(x)) for x in (exclude_ids or ()) if x}
         lookup = sensitive_lookup or {}
         inc_refs: List[str] = []
         sens_refs: List[str] = []
         sens_categories: Dict[str, str] = {}
+        excluded_note_count = 0
         for ref in refs:
-            cat = lookup.get(_bare_id(ref))
+            bare = _bare_id(ref)
+            if bare in excluded_bare:
+                excluded_note_count += 1
+                continue
+            cat = lookup.get(bare)
             if cat:
                 sens_refs.append(ref)
                 sens_categories[ref] = cat
@@ -165,6 +176,7 @@ def extract_proposed_selection(
             "include_refs": inc_refs,
             "sensitive_prompt_refs": sens_refs,
             "sensitive_categories": sens_categories,
+            "excluded_note_count": excluded_note_count,
             "summary_rationale": str(parsed_obj.get("summary_rationale") or "").strip(),
             "source": "structured_block",
         }
