@@ -10,6 +10,7 @@ from wahs_core.extractors import ClinicalItem, ExtractedChart, extract_bundle
 from wahs_core.ports import EnrichmentDisclosure, EnrichmentInput, EnrichmentOutput
 
 _INVALIDATED_STATUSES = {"entered-in-error", "cancelled", "noshow"}
+_MAX_RECOVERY_SNIPPET_CHARS = 1200
 _OVERFLOW_STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "what", "when", "where",
     "which", "why", "how", "are", "was", "were", "have", "has", "had", "been",
@@ -294,18 +295,21 @@ class OmittedRecordRecoveryEnricher:
         lines: List[str] = []
         new_cits: Dict[str, Dict[str, Any]] = {}
         next_idx = max_idx + 1
+        top_oversized: Optional[Tuple[ClinicalItem, str, str, str]] = None
         for _, _dint, it in scored[:10]:
             ruuid = it.resource_uuid or (it.member_uuids[0] if it.member_uuids else "")
             if not ruuid:
                 continue
             snippet = (it.text or it.display or it.resource_type).strip()
-            if len(snippet) > 220:
-                snippet = snippet[:217].rstrip() + "..."
+            if len(snippet) > _MAX_RECOVERY_SNIPPET_CHARS:
+                snippet = snippet[: _MAX_RECOVERY_SNIPPET_CHARS - 3].rstrip() + "..."
             dt_p = f"({it.date}) " if it.date else ""
             cand_line = f"[{next_idx}] {dt_p}{snippet}"
             trial = "\n".join([heading, *lines, cand_line])
             if inp.token_counter(trial) > inp.max_tokens:
-                break
+                if top_oversized is None:
+                    top_oversized = (it, ruuid, dt_p, snippet)
+                continue
             lines.append(cand_line)
             new_cits[str(next_idx)] = {
                 "index": next_idx,
@@ -318,6 +322,31 @@ class OmittedRecordRecoveryEnricher:
                 **({"memberIds": list(it.member_uuids)} if it.member_uuids else {}),
             }
             next_idx += 1
+
+        if not lines and top_oversized is not None:
+            it, ruuid, dt_p, snippet = top_oversized
+            lo, hi, best_len = 80, len(snippet), 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = f"[{next_idx}] {dt_p}{snippet[:mid].rstrip()}..."
+                if inp.token_counter("\n".join([heading, cand])) <= inp.max_tokens:
+                    best_len = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best_len >= 80:
+                trimmed = snippet[:best_len].rstrip() + "..."
+                lines.append(f"[{next_idx}] {dt_p}{trimmed}")
+                new_cits[str(next_idx)] = {
+                    "index": next_idx,
+                    "resourceType": it.resource_type,
+                    "id": ruuid,
+                    "source": it.source_org or "Overflow Recovery",
+                    "section": it.section,
+                    "date": it.date or "",
+                    "display": it.display or trimmed,
+                    **({"memberIds": list(it.member_uuids)} if it.member_uuids else {}),
+                }
 
         if not lines:
             return None
